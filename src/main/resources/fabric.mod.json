@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "keyfinder",
+  "version": "${version}",
+  "name": "KeyFinder",
+  "environment": "client",
+  "entrypoints": {
+    "client": ["keyfinder.KeyFinder"]
+  },
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "minecraft": "1.21.11",
+    "fabric-api": "*"
+  }
+}
