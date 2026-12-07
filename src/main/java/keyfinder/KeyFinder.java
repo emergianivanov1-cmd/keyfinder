@@ -448,4 +448,4 @@ public class KeyFinder implements ClientModInitializer {
             var win = mc.getWindow();
             double mx = mc.mouse.getX() * win.getScaledWidth() / (double) win.getWidth();
             double my = mc.mouse.getY() * win.getScaledHeight() / (double) win.getHeight();
-            boolean down = GLFW.glfwGetMouseButton(win.getHandle(), GLFW.GLFW_MOUSE_BUTTON_LEFT) == GLFW.GLFW_PRES
+            boolean down = GLFW.glfwGetMouseButton(win.getHandle(), GLFW.GLFW_MOUSE_BUTTON_LEFT) == GLFW.GLFW_PRESS
