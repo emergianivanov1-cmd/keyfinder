@@ -20,6 +20,8 @@ import net.minecraft.client.gui.screen.ingame.GenericContainerScreen;
 import net.minecraft.client.sound.PositionedSoundInstance;
 import net.minecraft.component.DataComponentTypes;
 import net.minecraft.entity.Entity;
+import net.minecraft.entity.effect.StatusEffectInstance;
+import net.minecraft.entity.effect.StatusEffects;
 import net.minecraft.entity.vehicle.ChestMinecartEntity;
 import net.minecraft.item.ItemStack;
 import net.minecraft.item.Items;
@@ -39,6 +41,7 @@ import net.minecraft.util.math.Box;
 import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Vec3d;
+import net.minecraft.world.RaycastContext;
 import org.lwjgl.glfw.GLFW;
 
 import java.nio.file.Files;
@@ -57,9 +60,8 @@ public class KeyFinder implements ClientModInitializer {
     // ===== НАСТРОЙКИ =====
     static final int TOGGLE_KEY = GLFW.GLFW_KEY_K; // вкл/выкл
     static final int RESET_KEY = GLFW.GLFW_KEY_J;  // стереть память
-    static final int OCEAN_DEPTH = 5;
+    static final int FULLBRIGHT_KEY = GLFW.GLFW_KEY_L;
     static final int PLAYER_RADIUS = 65;
-    static final double PICK_LOW = 0.15, PICK_OK = 0.90;
     static final int STUCK_TICKS = 300; // 15 сек
     static final int TW = 124, TH = 18; // панель таймера
     static final int IW = 104, IH = 16; // индикатор ВКЛ/ВЫКЛ
@@ -67,7 +69,6 @@ public class KeyFinder implements ClientModInitializer {
     static final String S_SEARCH = "Долбоёб, он ищет...";
     static final String S_GO = "Да блять, я иду к нему";
     static final String S_OPEN = "Гандон, я его уже открыл";
-    static final String ORES = "coal_ore deepslate_coal_ore lapis_ore deepslate_lapis_ore redstone_ore deepslate_redstone_ore diamond_ore deepslate_diamond_ore emerald_ore deepslate_emerald_ore nether_quartz_ore";
     static final Set<net.minecraft.item.Item> TRASH = Set.of(
         Items.COBBLESTONE, Items.STONE, Items.COBBLED_DEEPSLATE, Items.DEEPSLATE, Items.GRAVEL,
         Items.DIRT, Items.COARSE_DIRT, Items.ANDESITE, Items.DIORITE, Items.GRANITE,
@@ -76,7 +77,7 @@ public class KeyFinder implements ClientModInitializer {
     static final int RED = 0xFFFF5555, YELLOW = 0xFFFFFF55, GREEN = 0xFF55FF55, GOLD = 0xFFFFAA00,
         AQUA = 0xFF55FFFF, WHITE = 0xFFFFFFFF, PURPLE = 0xFFFF55FF, BLUE = 0xFF5599FF;
 
-    enum St { SEARCH, GO, OPEN, LOOT, EC, SPAWNER, EAT, REPAIR, ESC, LEAVE, SWAP, OCEAN }
+    enum St { SEARCH, GO, OPEN, LOOT, EC, SPAWNER, EAT, ESC, LEAVE, SWAP }
 
     record Notice(String text, int color, long until) {}
 
@@ -104,14 +105,12 @@ public class KeyFinder implements ClientModInitializer {
     static int cBlue, cGreen, cRed, cOther, cGapple, cChapple;
     static String status = "";
     static int statusColor = WHITE;
-    static long greenUntil, lastEat, repairBanUntil, lastPrivTick, stuckAt, repLastGain, lastProgress, expTick, returnAt, lastOcean;
-    static boolean privHit, lootTook, escRepeat, spPathed, spStopped, spBroke, exploring, breakSeen;
-    static boolean eatSwapped, toggleDown, resetDown;
-    static int lootGuard, ecStep, ecGuard, escStep, eatStep, eatTicks, eatPrev = -1, repStep, mainPick = -1, eatTries;
-    static int glitch, swapStep, swapPrev, brkTicks, waterTicks, regoto;
-    static int oceanStep, oceanTicks, digStartY, sealTries;
+    static long greenUntil, lastEat, lastPrivTick, stuckAt, lastProgress, expTick, returnAt;
+    static boolean privHit, lootTook, escRepeat, spPathed, spBroke, exploring, breakSeen;
+    static boolean eatSwapped, toggleDown, resetDown, fullbright, fbDown;
+    static int lootGuard, ecStep, ecGuard, escStep, eatStep, eatTicks, eatPrev = -1, mainPick = -1, eatTries;
+    static int glitch, swapStep, swapPrev, brkTicks, waterTicks, regoto, spPhase, spPrev;
     static float eatPitch;
-    static double repBest;
     static BlockPos brkPos;
     static Vec3d stuckPos = Vec3d.ZERO, lastPos = Vec3d.ZERO, expPos = Vec3d.ZERO;
 
@@ -164,11 +163,6 @@ public class KeyFinder implements ClientModInitializer {
         return -1;
     }
 
-    static double dur(ItemStack s) {
-        if (!s.isDamageable() || s.getMaxDamage() <= 0) return 1.0;
-        return 1.0 - s.getDamage() / (double) s.getMaxDamage();
-    }
-
     // ===== УТИЛИТЫ =====
     static void say(MinecraftClient mc, String m) {
         if (mc.player != null) mc.player.sendMessage(Text.literal("[KeyFinder] " + m), false);
@@ -181,6 +175,7 @@ public class KeyFinder implements ClientModInitializer {
     static void releaseKeys(MinecraftClient mc) {
         mc.options.useKey.setPressed(false);
         mc.options.sneakKey.setPressed(false);
+        mc.options.attackKey.setPressed(false);
     }
 
     // клавиша F: обмен рук
@@ -206,10 +201,26 @@ public class KeyFinder implements ClientModInitializer {
         mc.player.setPitch((float) -Math.toDegrees(Math.atan2(dy, h)));
     }
 
+    // нет ли блоков между нами и целью
+    static boolean canSee(MinecraftClient mc, Vec3d to, boolean block) {
+        var hit = mc.world.raycast(new RaycastContext(
+            mc.player.getEyePos(), to,
+            block ? RaycastContext.ShapeType.OUTLINE : RaycastContext.ShapeType.COLLIDER,
+            RaycastContext.FluidHandling.NONE, mc.player));
+        if (hit.getType() == HitResult.Type.MISS) return true;
+        return block && tPos != null && hit.getBlockPos().equals(tPos);
+    }
+
     static boolean inReach(MinecraftClient mc) {
         Vec3d eye = mc.player.getEyePos();
-        if (tEnt != null) return closest(tEnt.getBoundingBox(), eye).squaredDistanceTo(eye) <= 2.8 * 2.8;
-        if (tPos != null) return closest(new Box(tPos), eye).squaredDistanceTo(eye) <= 4.0 * 4.0;
+        if (tEnt != null) {
+            Vec3d p = closest(tEnt.getBoundingBox(), eye);
+            return p.squaredDistanceTo(eye) <= 2.8 * 2.8 && canSee(mc, p, false);
+        }
+        if (tPos != null) {
+            return closest(new Box(tPos), eye).squaredDistanceTo(eye) <= 4.0 * 4.0
+                && canSee(mc, Vec3d.ofCenter(tPos), true);
+        }
         return false;
     }
 
@@ -230,10 +241,11 @@ public class KeyFinder implements ClientModInitializer {
 
     static BlockPos goal() { return tEnt != null ? tEnt.getBlockPos() : tPos; }
 
-    // клетка рядом с сундуком (в сам сундук Баритон идти не любит)
+    // куда идти: на сам сундук сверху, иначе рядом с ним
     static BlockPos approach(MinecraftClient mc) {
         BlockPos g = goal();
         if (g == null || tEnt != null) return g;
+        if (mc.world.getBlockState(g.up()).isAir()) return g.up();
         for (Direction d : Direction.Type.HORIZONTAL) {
             BlockPos n = g.offset(d);
             if (mc.world.getBlockState(n).isAir() && mc.world.getBlockState(n.up()).isAir()) return n;
@@ -302,7 +314,7 @@ public class KeyFinder implements ClientModInitializer {
         return false;
     }
 
-    // есть ли вода над целью (океан/озеро)
+    // есть ли вода над целью (океан, озеро)
     static boolean waterAbove(MinecraftClient mc, BlockPos p) {
         for (int dy = 1; dy <= 64; dy++) {
             BlockPos q = p.up(dy);
@@ -310,12 +322,6 @@ public class KeyFinder implements ClientModInitializer {
             if (mc.world.getFluidState(q).isIn(FluidTags.WATER)) return true;
         }
         return false;
-    }
-
-    static int findPlaceSlot(MinecraftClient mc) {
-        for (int i = 0; i < 9; i++)
-            if (isTrash(mc.player.getInventory().getStack(i))) return i;
-        return -1;
     }
         // ===== СТАТИСТИКА / УВЕДОМЛЕНИЯ =====
     static void resetStats() {
@@ -347,10 +353,8 @@ public class KeyFinder implements ClientModInitializer {
             case EC -> { status = "Прячу лут в /ec"; statusColor = AQUA; }
             case SPAWNER -> { status = "Ломаю спавнер ради опыта"; statusColor = YELLOW; }
             case EAT -> { status = "Ем"; statusColor = WHITE; }
-            case REPAIR -> { status = "Чиню кирку (копаю руду)"; statusColor = YELLOW; }
             case ESC -> { status = "Игрок рядом, прячусь на /home"; statusColor = RED; }
             case LEAVE -> { status = "Приват, ухожу"; statusColor = RED; }
-            case OCEAN -> { status = "Ныряю к цели"; statusColor = YELLOW; }
         }
     }
 
@@ -421,7 +425,7 @@ public class KeyFinder implements ClientModInitializer {
     }
 
     static void toSpawnerOrSearch() {
-        if (spawnerPos != null) { st = St.SPAWNER; spPathed = false; spStopped = false; spBroke = false; timeout = 0; }
+        if (spawnerPos != null) { st = St.SPAWNER; spPathed = false; spBroke = false; spPhase = 0; timeout = 0; }
         else st = St.SEARCH;
     }
 
@@ -496,7 +500,7 @@ public class KeyFinder implements ClientModInitializer {
             }
         } else { brkTicks = 0; brkPos = null; }
         return false;
-                 }
+                }
         // ===== HUD =====
     static boolean inBox(double mx, double my, int x, int y, int w, int h) {
         return mx >= x && mx <= x + w && my >= y && my <= y + h;
@@ -607,7 +611,7 @@ public class KeyFinder implements ClientModInitializer {
             for (String l : Files.readAllLines(friendsPath()))
                 if (!l.isBlank()) friends.add(l.trim().toLowerCase());
         } catch (Exception ignored) {}
-            }
+                              }
         // ===== ИНИЦИАЛИЗАЦИЯ =====
     public void onInitializeClient() {
         loadHud();
@@ -667,7 +671,7 @@ public class KeyFinder implements ClientModInitializer {
             tick++;
             if (tick % 6000 == 0) noSpawner.clear();
 
-            // бинды: K вкл/выкл, J стереть память
+            // бинды: K вкл/выкл, J стереть память, L фулбрайт
             if (mc.player != null && mc.currentScreen == null) {
                 long wh = mc.getWindow().getHandle();
                 boolean k = GLFW.glfwGetKey(wh, TOGGLE_KEY) == GLFW.GLFW_PRESS;
@@ -676,6 +680,17 @@ public class KeyFinder implements ClientModInitializer {
                 boolean r = GLFW.glfwGetKey(wh, RESET_KEY) == GLFW.GLFW_PRESS;
                 if (r && !resetDown) handle("reset");
                 resetDown = r;
+                boolean f = GLFW.glfwGetKey(wh, FULLBRIGHT_KEY) == GLFW.GLFW_PRESS;
+                if (f && !fbDown) {
+                    fullbright = !fullbright;
+                    if (!fullbright) mc.player.removeStatusEffect(StatusEffects.NIGHT_VISION);
+                    say(mc, "фулбрайт " + (fullbright ? "ВКЛ" : "ВЫКЛ"));
+                }
+                fbDown = f;
+            }
+            if (mc.player != null && fullbright && tick % 40 == 0
+                && !mc.player.hasStatusEffect(StatusEffects.NIGHT_VISION)) {
+                mc.player.addStatusEffect(new StatusEffectInstance(StatusEffects.NIGHT_VISION, 1000000, 0, false, false));
             }
 
             if (!enabled || mc.player == null || mc.world == null || mc.interactionManager == null) return;
@@ -692,7 +707,7 @@ public class KeyFinder implements ClientModInitializer {
                 if (privHit && st != St.ESC && st != St.EAT && st != St.LEAVE) {
                     privHit = false; releaseKeys(mc); startLeave(mc); return;
                 }
-                boolean free = st == St.SEARCH || st == St.GO || st == St.REPAIR || st == St.SPAWNER || st == St.OCEAN;
+                boolean free = st == St.SEARCH || st == St.GO || st == St.SPAWNER;
                 if (free) {
                     if (playerNear(mc)) {
                         baritone(mc, "#stop");
@@ -705,10 +720,6 @@ public class KeyFinder implements ClientModInitializer {
                         releaseKeys(mc);
                         st = St.EAT; eatStep = 0;
                         return;
-                    }
-                    if (st != St.REPAIR && tick >= repairBanUntil && mainPick >= 0) {
-                        ItemStack p = mc.player.getInventory().getStack(mainPick);
-                        if (p.isDamageable() && dur(p) < PICK_LOW) { releaseKeys(mc); st = St.REPAIR; repStep = 0; return; }
                     }
                 }
             }
@@ -751,11 +762,14 @@ public class KeyFinder implements ClientModInitializer {
                     exploring = false;
                     if (tEnt != null) tPos = tEnt.getBlockPos();
                     spawnerPos = foundSp;
-                    say(mc, (tEnt != null ? "вагонетка: " : "сундук: ") + tPos.toShortString());
                     if (waterAbove(mc, tPos)) {
-                        st = St.OCEAN; oceanStep = 0; oceanTicks = 0; lastOcean = -1000;
+                        banTarget(1000000);
+                        say(mc, "цель под водой, пропускаю: " + tPos.toShortString());
+                        tEnt = null; tPos = null; spawnerPos = null;
+                        wait = 5;
                         return;
                     }
+                    say(mc, (tEnt != null ? "вагонетка: " : "сундук: ") + tPos.toShortString());
                     goTo(mc);
                     beginGo(mc);
                 }
@@ -794,7 +808,7 @@ public class KeyFinder implements ClientModInitializer {
                         goTo(mc);
                         st = St.GO; stuckAt = tick; stuckPos = pos(mc); lastPos = stuckPos; lastProgress = tick;
                     }
-                    }
+                }
                                     case OPEN -> {
                     if (mc.currentScreen instanceof GenericContainerScreen) {
                         st = St.LOOT; lootGuard = 0; lootTook = false; greenUntil = tick + 80;
@@ -847,27 +861,46 @@ public class KeyFinder implements ClientModInitializer {
                 }
                 case SPAWNER -> {
                     if (spawnerPos == null || !mc.world.getBlockState(spawnerPos).isOf(Blocks.SPAWNER)) {
+                        mc.options.attackKey.setPressed(false);
                         wait = spBroke ? 40 : 5;
                         spawnerPos = null; st = St.SEARCH;
                         return;
                     }
                     timeout++;
                     Vec3d eye = mc.player.getEyePos();
-                    Vec3d c = Vec3d.ofCenter(spawnerPos);
-                    if (closest(new Box(spawnerPos), eye).squaredDistanceTo(eye) <= 4.2 * 4.2) {
-                        if (!spStopped) { baritone(mc, "#stop"); spStopped = true; }
-                        if (mainPick >= 0 && mc.player.getInventory().getSelectedSlot() != mainPick)
-                            mc.player.getInventory().setSelectedSlot(mainPick);
-                        lookAt(mc, c);
-                        Direction face = Direction.getFacing(eye.x - c.x, eye.y - c.y, eye.z - c.z);
-                        mc.interactionManager.updateBlockBreakingProgress(spawnerPos, face);
-                        mc.player.swingHand(Hand.MAIN_HAND);
-                        spBroke = true;
-                    } else if (!spPathed) {
-                        baritone(mc, "#goto " + spawnerPos.getX() + " " + spawnerPos.getY() + " " + spawnerPos.getZ());
-                        spPathed = true;
+                    double dist = closest(new Box(spawnerPos), eye).distanceTo(eye);
+                    if (dist <= 2.2) {
+                        if (spPhase == 0) { // подошли вплотную: берём другой слот
+                            baritone(mc, "#stop");
+                            spPrev = mc.player.getInventory().getSelectedSlot();
+                            int other = ((mainPick >= 0 ? mainPick : spPrev) + 1) % 9;
+                            mc.player.getInventory().setSelectedSlot(other);
+                            spPhase = 1; wait = 8;
+                        } else if (spPhase == 1) { // возвращаем кирку
+                            mc.player.getInventory().setSelectedSlot(mainPick >= 0 ? mainPick : spPrev);
+                            spPhase = 2; wait = 6;
+                        } else { // копаем: держим левую кнопку
+                            lookAt(mc, Vec3d.ofCenter(spawnerPos));
+                            mc.options.attackKey.setPressed(true);
+                            spBroke = true;
+                        }
+                    } else {
+                        mc.options.attackKey.setPressed(false);
+                        spPhase = 0;
+                        if (!spPathed || tick % 100 == 0) {
+                            BlockPos n = spawnerPos.up();
+                            for (Direction d : Direction.Type.HORIZONTAL) {
+                                BlockPos q = spawnerPos.offset(d);
+                                if (mc.world.getBlockState(q).isAir() && mc.world.getBlockState(q.up()).isAir()) { n = q; break; }
+                            }
+                            baritone(mc, "#goto " + n.getX() + " " + n.getY() + " " + n.getZ());
+                            spPathed = true;
+                        }
                     }
-                    if (timeout > 900) { baritone(mc, "#stop"); spawnerPos = null; st = St.SEARCH; }
+                    if (timeout > 1200) {
+                        mc.options.attackKey.setPressed(false);
+                        baritone(mc, "#stop"); spawnerPos = null; st = St.SEARCH;
+                    }
                 }
                 case EAT -> {
                     switch (eatStep) {
@@ -896,7 +929,7 @@ public class KeyFinder implements ClientModInitializer {
                             if (isFood(mc.player.getOffHandStack())) eatStep = 3;
                             else if (++eatTries > 3) {
                                 if (eatPrev >= 0) mc.player.getInventory().setSelectedSlot(eatPrev);
-                                lastEat = tick; st = St.SEARCH; wait = 5;
+                                lastEat = tick; exploring = false; st = St.SEARCH; wait = 5;
                             } else wait = 5;
                         }
                         case 3 -> {
@@ -915,32 +948,10 @@ public class KeyFinder implements ClientModInitializer {
                         case 5 -> {
                             if (eatPrev >= 0) mc.player.getInventory().setSelectedSlot(eatPrev);
                             mc.player.setPitch(eatPitch);
-                            lastEat = tick; st = St.SEARCH; wait = 5;
+                            lastEat = tick; exploring = false; st = St.SEARCH; wait = 5;
                         }
-                        default -> { st = St.SEARCH; }
+                        default -> { exploring = false; st = St.SEARCH; }
                     }
-                }
-                case REPAIR -> {
-                    ItemStack p = mc.player.getInventory().getStack(mainPick);
-                    double d = dur(p);
-                    if (repStep == 0) {
-                        mc.player.getInventory().setSelectedSlot(mainPick);
-                        baritone(mc, "#mine " + ORES);
-                        repStep = 1; repBest = d; repLastGain = tick;
-                        return;
-                    }
-                    if (d >= PICK_OK) {
-                        baritone(mc, "#stop"); say(mc, "кирка починена");
-                        st = St.SEARCH; repStep = 0; return;
-                    }
-                    if (d > repBest + 0.002) { repBest = d; repLastGain = tick; }
-                    if (tick - repLastGain > 6000) {
-                        baritone(mc, "#stop");
-                        say(mc, "кирка не чинится (нет Mending?), иду дальше");
-                        repairBanUntil = tick + 24000; st = St.SEARCH; repStep = 0;
-                        return;
-                    }
-                    wait = 10;
                 }
                 case ESC -> {
                     if (escStep == 0) {
@@ -954,101 +965,16 @@ public class KeyFinder implements ClientModInitializer {
                         escStep = 3; wait = 120;
                     } else {
                         if (playerNear(mc)) { escRepeat = true; escStep = 1; wait = 20; }
-                        else { escRepeat = false; st = St.SEARCH; wait = 20; }
+                        else { escRepeat = false; exploring = false; st = St.SEARCH; wait = 20; }
                     }
                 }
                 case LEAVE -> {
                     timeout++;
                     if (Math.hypot(mc.player.getX() - leaveTo.getX(), mc.player.getZ() - leaveTo.getZ()) < 4 || timeout > 900) {
-                        baritone(mc, "#stop"); st = St.SEARCH; wait = 10;
-                    }
-                }
-                case OCEAN -> {
-                    if (tPos == null || (tEnt != null && tEnt.isRemoved())) {
-                        releaseKeys(mc); markVisited(mc); st = St.SEARCH; return;
-                    }
-                    if (++oceanTicks > 6000) {
-                        giveUp(mc, "океан: слишком долго, меняю цель", 12000);
-                        return;
-                    }
-                    switch (oceanStep) {
-                        case 0 -> { // подплыть к точке над целью
-                            double hd = Math.hypot(mc.player.getX() - (tPos.getX() + 0.5), mc.player.getZ() - (tPos.getZ() + 0.5));
-                            if (hd < 3.0) { baritone(mc, "#stop"); oceanStep = 1; wait = 5; }
-                            else if (tick - lastOcean > 100) {
-                                baritone(mc, "#goto " + tPos.getX() + " " + tPos.getZ());
-                                lastOcean = tick;
-                            }
-                        }
-                        case 1 -> { // нырнуть до дна
-                            if (mc.player.isOnGround()) {
-                                mc.options.sneakKey.setPressed(false);
-                                BlockPos feet = mc.player.getBlockPos();
-                                digStartY = feet.getY();
-                                for (int dy = 1; dy <= OCEAN_DEPTH + 3; dy++) {
-                                    if (mc.world.getFluidState(feet.down(dy)).isIn(FluidTags.LAVA)) {
-                                        giveUp(mc, "под дном лава, меняю цель", 12000);
-                                        return;
-                                    }
-                                }
-                                oceanStep = 2;
-                            } else {
-                                mc.options.sneakKey.setPressed(true);
-                            }
-                        }
-                        case 2 -> { // копаем вниз
-                            BlockPos feet = mc.player.getBlockPos();
-                            if (feet.getY() <= digStartY - OCEAN_DEPTH) {
-                                mc.options.sneakKey.setPressed(false);
-                                oceanStep = 3; sealTries = 0; wait = 5;
-                                return;
-                            }
-                            BlockPos below = feet.down();
-                            BlockState bs = mc.world.getBlockState(below);
-                            if (!bs.getFluidState().isEmpty() || bs.isAir()) {
-                                mc.options.sneakKey.setPressed(true);
-                                return;
-                            }
-                            mc.options.sneakKey.setPressed(false);
-                            if (mainPick >= 0) mc.player.getInventory().setSelectedSlot(mainPick);
-                            lookAt(mc, Vec3d.ofCenter(below));
-                            mc.interactionManager.updateBlockBreakingProgress(below, Direction.UP);
-                            mc.player.swingHand(Hand.MAIN_HAND);
-                        }
-                        case 3 -> { // булыжник над головой
-                            int slot = findPlaceSlot(mc);
-                            if (slot == -1 || sealTries++ > 6) { oceanStep = 4; return; }
-                            mc.player.getInventory().setSelectedSlot(slot);
-                            BlockPos place = mc.player.getBlockPos().up(2);
-                            BlockState ps = mc.world.getBlockState(place);
-                            if (ps.isAir() || !ps.getFluidState().isEmpty()) {
-                                boolean ok = false;
-                                for (Direction d : Direction.Type.HORIZONTAL) {
-                                    BlockPos wall = place.offset(d);
-                                    BlockState ws = mc.world.getBlockState(wall);
-                                    if (ws.isAir() || !ws.getFluidState().isEmpty()) continue;
-                                    Direction face = d.getOpposite();
-                                    Vec3d hp = Vec3d.ofCenter(wall).offset(face, 0.5);
-                                    lookAt(mc, hp);
-                                    mc.interactionManager.interactBlock(mc.player, Hand.MAIN_HAND,
-                                        new BlockHitResult(hp, face, wall, false));
-                                    ok = true;
-                                    break;
-                                }
-                                if (!ok) { oceanStep = 4; return; }
-                                wait = 6;
-                            } else {
-                                oceanStep = 4;
-                            }
-                        }
-                        default -> { // дальше копаем к цели как обычно
-                            if (mainPick >= 0) mc.player.getInventory().setSelectedSlot(mainPick);
-                            goTo(mc);
-                            beginGo(mc);
-                        }
+                        baritone(mc, "#stop"); exploring = false; st = St.SEARCH; wait = 10;
                     }
                 }
             }
         });
     }
-                }
+                                    }
