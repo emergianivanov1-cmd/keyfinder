@@ -147,7 +147,6 @@ public class KeyFinder implements ClientModInitializer {
     }
 
     static int trashSlot(GenericContainerScreenHandler h, int size) {
-        // только основной инвентарь (27), хотбар не трогаем
         for (int i = size; i < size + 27 && i < h.slots.size(); i++)
             if (isTrash(h.getSlot(i).getStack())) return i;
         return -1;
@@ -166,6 +165,10 @@ public class KeyFinder implements ClientModInitializer {
     static void baritone(MinecraftClient mc, String cmd) { mc.player.networkHandler.sendChatMessage(cmd); }
 
     static void cmd(MinecraftClient mc, String c) { mc.player.networkHandler.sendChatCommand(c); }
+
+    static Vec3d pos(MinecraftClient mc) {
+        return new Vec3d(mc.player.getX(), mc.player.getY(), mc.player.getZ());
+    }
 
     static Vec3d closest(Box b, Vec3d p) {
         return new Vec3d(MathHelper.clamp(p.x, b.minX, b.maxX), MathHelper.clamp(p.y, b.minY, b.maxY),
@@ -364,9 +367,9 @@ public class KeyFinder implements ClientModInitializer {
             int t = trashSlot(h, size);
             if (t == -1) { say(mc, "нет места в инвентаре"); finishLoot(mc); return; }
             if (roomFor(h, 0, size, h.getSlot(t).getStack()))
-                mc.interactionManager.clickSlot(h.syncId, t, 0, SlotActionType.QUICK_MOVE, mc.player); // мусор в сундук
+                mc.interactionManager.clickSlot(h.syncId, t, 0, SlotActionType.QUICK_MOVE, mc.player);
             else
-                mc.interactionManager.clickSlot(h.syncId, t, 1, SlotActionType.THROW, mc.player);      // выкинуть стак
+                mc.interactionManager.clickSlot(h.syncId, t, 1, SlotActionType.THROW, mc.player);
         }
         wait = 2;
     }
@@ -415,9 +418,8 @@ public class KeyFinder implements ClientModInitializer {
             }
         } else { brkTicks = 0; brkPos = null; }
         return false;
-    }
-
-    // ===== HUD =====
+        }
+        // ===== HUD =====
     static void renderHud(DrawContext ctx, MinecraftClient mc) {
         if (mc.player == null) return;
         var tr = mc.textRenderer;
@@ -448,7 +450,7 @@ public class KeyFinder implements ClientModInitializer {
             var win = mc.getWindow();
             double mx = mc.mouse.getX() * win.getScaledWidth() / (double) win.getWidth();
             double my = mc.mouse.getY() * win.getScaledHeight() / (double) win.getHeight();
-                        boolean down = GLFW.glfwGetMouseButton(win.getHandle(), GLFW.GLFW_MOUSE_BUTTON_LEFT) == GLFW.GLFW_PRESS;
+            boolean down = GLFW.glfwGetMouseButton(win.getHandle(), GLFW.GLFW_MOUSE_BUTTON_LEFT) == GLFW.GLFW_PRESS;
             if (down && !wasDown && mx >= hudX && mx <= hudX + pw && my >= hudY && my <= hudY + ph) {
                 dragging = true; dragDX = (int) mx - hudX; dragDY = (int) my - hudY;
             }
@@ -552,7 +554,7 @@ public class KeyFinder implements ClientModInitializer {
             switch (st) {
                 case SEARCH -> {
                     tEnt = null; tPos = null; spawnerPos = null;
-                    Vec3d me = mc.player.getPos();
+                    Vec3d me = pos(mc);
                     double best = Double.MAX_VALUE;
                     BlockPos foundSp = null;
                     for (Entity e : mc.world.getEntities()) {
@@ -582,7 +584,7 @@ public class KeyFinder implements ClientModInitializer {
                     say(mc, (tEnt != null ? "вагонетка: " : "сундук: ") + tPos.toShortString());
                     goTo(mc);
                     st = St.GO; timeout = 0; glitch = 0; waterTicks = 0; brkTicks = 0;
-                    stuckAt = tick; stuckPos = mc.player.getPos();
+                    stuckAt = tick; stuckPos = pos(mc);
                 }
                 case GO -> {
                     if (tEnt != null && tEnt.isRemoved()) { markVisited(mc); st = St.SEARCH; return; }
@@ -593,8 +595,8 @@ public class KeyFinder implements ClientModInitializer {
                     if (timeout > 3600) { giveUp(mc, "не дошёл, меняю цель", 12000); return; }
                     if (watchBreak(mc)) return;
                     if (tick - stuckAt >= STUCK_TICKS) {
-                        double moved = mc.player.getPos().distanceTo(stuckPos);
-                        stuckPos = mc.player.getPos(); stuckAt = tick;
+                        double moved = pos(mc).distanceTo(stuckPos);
+                        stuckPos = pos(mc); stuckAt = tick;
                         if (moved < 3.0) { giveUp(mc, "застрял, ищу другой путь", 6000); return; }
                     }
                 }
@@ -608,7 +610,7 @@ public class KeyFinder implements ClientModInitializer {
                         swapStep = 3; wait = 4;
                     } else {
                         goTo(mc);
-                        st = St.GO; stuckAt = tick; stuckPos = mc.player.getPos();
+                        st = St.GO; stuckAt = tick; stuckPos = pos(mc);
                     }
                 }
                 case OPEN -> {
@@ -757,4 +759,4 @@ public class KeyFinder implements ClientModInitializer {
             }
         });
     }
-                        }
+            }
