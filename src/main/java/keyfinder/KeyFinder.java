@@ -448,4 +448,313 @@ public class KeyFinder implements ClientModInitializer {
             var win = mc.getWindow();
             double mx = mc.mouse.getX() * win.getScaledWidth() / (double) win.getWidth();
             double my = mc.mouse.getY() * win.getScaledHeight() / (double) win.getHeight();
-            boolean down = GLFW.glfwGetMouseButton(win.getHandle(), GLFW.GLFW_MOUSE_BUTTON_LEFT) == GLFW.GLFW_PRESS;
+                        boolean down = GLFW.glfwGetMouseButton(win.getHandle(), GLFW.GLFW_MOUSE_BUTTON_LEFT) == GLFW.GLFW_PRESS;
+            if (down && !wasDown && mx >= hudX && mx <= hudX + pw && my >= hudY && my <= hudY + ph) {
+                dragging = true; dragDX = (int) mx - hudX; dragDY = (int) my - hudY;
+            }
+            if (dragging && down) {
+                hudX = MathHelper.clamp((int) mx - dragDX, 0, sw - pw);
+                hudY = MathHelper.clamp((int) my - dragDY, 0, sh - ph);
+            }
+            if (!down && dragging) { dragging = false; saveHud(); }
+            wasDown = down;
+        } else { dragging = false; wasDown = false; }
+
+        ctx.fill(hudX, hudY, hudX + pw, hudY + ph, 0xAA000000);
+        for (int i = 0; i < lines.length; i++)
+            ctx.drawTextWithShadow(tr, lines[i], hudX + 5, hudY + 4 + i * 11, cols[i]);
+        if (chat) ctx.drawTextWithShadow(tr, "тяни мышкой", hudX, hudY + ph + 2, 0xFFAAAAAA);
+    }
+
+    static Path cfgPath() { return FabricLoader.getInstance().getConfigDir().resolve("keyfinder.txt"); }
+
+    static void saveHud() {
+        try { Files.writeString(cfgPath(), hudX + "," + hudY); } catch (Exception ignored) {}
+    }
+
+    static void loadHud() {
+        try {
+            String[] p = Files.readString(cfgPath()).trim().split(",");
+            hudX = Integer.parseInt(p[0]); hudY = Integer.parseInt(p[1]);
+        } catch (Exception ignored) {}
+    }
+
+    // ===== ИНИЦИАЛИЗАЦИЯ =====
+    public void onInitializeClient() {
+        loadHud();
+
+        ClientSendMessageEvents.ALLOW_CHAT.register(msg -> {
+            String m = msg.trim();
+            if (m.startsWith("#keyfinder")) {
+                String[] p = m.split("\\s+");
+                handle(p.length > 1 ? p[1] : "");
+                return false;
+            }
+            return true;
+        });
+
+        ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) ->
+            dispatcher.register(ClientCommandManager.literal("keyfinder")
+                .then(ClientCommandManager.argument("action", StringArgumentType.word())
+                    .executes(ctx -> {
+                        handle(StringArgumentType.getString(ctx, "action"));
+                        return 1;
+                    }))));
+
+        // приват (WorldGuard): "Hey! Sorry, but you can't break that block here."
+        ClientReceiveMessageEvents.GAME.register((msg, overlay) -> {
+            if (!enabled) return;
+            String t = msg.getString().toLowerCase().replace('’', '\'');
+            if (t.contains("that block here")) {
+                if (tick - lastPrivTick > 20) privHit = true;
+                lastPrivTick = tick;
+            }
+        });
+
+        HudRenderCallback.EVENT.register((ctx, tc) -> renderHud(ctx, MinecraftClient.getInstance()));
+
+        ClientTickEvents.END_CLIENT_TICK.register(mc -> {
+            tick++;
+            if (!enabled || mc.player == null || mc.world == null || mc.interactionManager == null) return;
+            if (!mc.player.isAlive()) { stopAll(mc, "умер, выключаюсь"); return; }
+            updateStatus();
+            if (tick % 40 == 0) {
+                trail.addLast(mc.player.getBlockPos());
+                if (trail.size() > 25) trail.removeFirst();
+            }
+            if (mc.currentScreen != null && st != St.OPEN && st != St.LOOT && st != St.EC) return;
+            if (wait > 0) { wait--; return; }
+
+            if (mc.currentScreen == null) {
+                if (privHit && st != St.ESC && st != St.EAT && st != St.LEAVE) {
+                    privHit = false; startLeave(mc); return;
+                }
+                boolean free = st == St.SEARCH || st == St.GO || st == St.REPAIR || st == St.SPAWNER;
+                if (free) {
+                    if (playerNear(mc)) {
+                        baritone(mc, "#stop");
+                        mc.options.useKey.setPressed(false);
+                        st = St.ESC; escStep = 0; escRepeat = false;
+                        return;
+                    }
+                    if (mc.player.getHungerManager().getFoodLevel() < 20 && tick - lastEat > 100) {
+                        baritone(mc, "#stop");
+                        st = St.EAT; eatStep = 0;
+                        return;
+                    }
+                    if (st != St.REPAIR && tick >= repairBanUntil && mainPick >= 0) {
+                        ItemStack p = mc.player.getInventory().getStack(mainPick);
+                        if (p.isDamageable() && dur(p) < PICK_LOW) { st = St.REPAIR; repStep = 0; return; }
+                    }
+                }
+            }
+
+            switch (st) {
+                case SEARCH -> {
+                    tEnt = null; tPos = null; spawnerPos = null;
+                    Vec3d me = mc.player.getPos();
+                    double best = Double.MAX_VALUE;
+                    BlockPos foundSp = null;
+                    for (Entity e : mc.world.getEntities()) {
+                        if (!(e instanceof ChestMinecartEntity) || visEnts.contains(e.getUuid())) continue;
+                        if (isBanned("e" + e.getUuid()) || inZone(e.getBlockPos())) continue;
+                        double d = e.squaredDistanceTo(me);
+                        if (d < best) { best = d; tEnt = e; }
+                    }
+                    if (tEnt != null) foundSp = findSpawner(mc, tEnt.getBlockPos(), 8);
+                    BlockPos pp = mc.player.getBlockPos();
+                    for (BlockPos q : BlockPos.iterateOutwards(pp, 40, 20, 40)) {
+                        if (!mc.world.getBlockState(q).isOf(Blocks.CHEST)) continue;
+                        if (visBlocks.contains(q) || isBanned("b" + q.asLong()) || inZone(q)) continue;
+                        BlockPos sp = findSpawner(mc, q, 5);
+                        if (sp == null) continue;
+                        double d = Vec3d.ofCenter(q).squaredDistanceTo(me);
+                        if (d < best) { best = d; tEnt = null; tPos = q.toImmutable(); foundSp = sp; }
+                        break;
+                    }
+                    if (tEnt == null && tPos == null) {
+                        if (tick - lastExplore > 200) { baritone(mc, "#explore"); lastExplore = tick; }
+                        wait = 20;
+                        return;
+                    }
+                    if (tEnt != null) tPos = tEnt.getBlockPos();
+                    spawnerPos = foundSp;
+                    say(mc, (tEnt != null ? "вагонетка: " : "сундук: ") + tPos.toShortString());
+                    goTo(mc);
+                    st = St.GO; timeout = 0; glitch = 0; waterTicks = 0; brkTicks = 0;
+                    stuckAt = tick; stuckPos = mc.player.getPos();
+                }
+                case GO -> {
+                    if (tEnt != null && tEnt.isRemoved()) { markVisited(mc); st = St.SEARCH; return; }
+                    if (inReach(mc)) { baritone(mc, "#stop"); st = St.OPEN; attempts = 0; wait = 3; return; }
+                    timeout++;
+                    if (mc.player.isTouchingWater()) waterTicks++; else waterTicks = 0;
+                    if (waterTicks > 400) { giveUp(mc, "долго в воде, меняю цель", 12000); return; }
+                    if (timeout > 3600) { giveUp(mc, "не дошёл, меняю цель", 12000); return; }
+                    if (watchBreak(mc)) return;
+                    if (tick - stuckAt >= STUCK_TICKS) {
+                        double moved = mc.player.getPos().distanceTo(stuckPos);
+                        stuckPos = mc.player.getPos(); stuckAt = tick;
+                        if (moved < 3.0) { giveUp(mc, "застрял, ищу другой путь", 6000); return; }
+                    }
+                }
+                case SWAP -> {
+                    if (swapStep == 1) {
+                        swapPrev = mc.player.getInventory().getSelectedSlot();
+                        mc.player.getInventory().setSelectedSlot((swapPrev + 1) % 9);
+                        swapStep = 2; wait = 6;
+                    } else if (swapStep == 2) {
+                        mc.player.getInventory().setSelectedSlot(swapPrev);
+                        swapStep = 3; wait = 4;
+                    } else {
+                        goTo(mc);
+                        st = St.GO; stuckAt = tick; stuckPos = mc.player.getPos();
+                    }
+                }
+                case OPEN -> {
+                    if (mc.currentScreen instanceof GenericContainerScreen) {
+                        st = St.LOOT; lootGuard = 0; lootTook = false; greenUntil = tick + 80;
+                        return;
+                    }
+                    if (attempts++ < 8) { interact(mc); wait = 8; }
+                    else { say(mc, "не открылось, пропускаю"); markVisited(mc); st = St.SEARCH; }
+                }
+                case LOOT -> {
+                    if (mc.currentScreen instanceof GenericContainerScreen scr) lootStep(mc, scr);
+                    else { markVisited(mc); lootTook = false; st = St.SEARCH; }
+                }
+                case EC -> {
+                    if (ecStep == 0) { cmd(mc, "ec"); ecStep = 1; timeout = 0; wait = 15; return; }
+                    timeout++;
+                    if (mc.currentScreen instanceof GenericContainerScreen scr) {
+                        var h = scr.getScreenHandler();
+                        int size = h.getRows() * 9, total = h.slots.size();
+                        if (h.getRows() >= 4) {
+                            int b = -1;
+                            for (int i = 0; i < size; i++) {
+                                ItemStack s = h.getSlot(i).getStack();
+                                if (s.isEmpty()) continue;
+                                String n = s.getName().getString().toLowerCase();
+                                if (n.contains("эндер") || n.contains("ender")) { b = i; break; }
+                            }
+                            if (b != -1) {
+                                mc.interactionManager.clickSlot(h.syncId, b, 0, SlotActionType.PICKUP, mc.player);
+                                wait = 15;
+                            } else if (timeout > 80) {
+                                say(mc, "не нашёл кнопку эндер-сундука");
+                                mc.player.closeHandledScreen();
+                                st = St.SEARCH; toSpawnerOrSearch(); wait = 10;
+                            }
+                        } else {
+                            int l = -1;
+                            for (int i = size; i < total; i++) if (want(h.getSlot(i).getStack())) { l = i; break; }
+                            if (l == -1 || ++ecGuard > 60) {
+                                mc.player.closeHandledScreen();
+                                toSpawnerOrSearch(); wait = 10;
+                            } else {
+                                mc.interactionManager.clickSlot(h.syncId, l, 0, SlotActionType.QUICK_MOVE, mc.player);
+                                wait = 2;
+                            }
+                        }
+                    } else if (timeout > 100) {
+                        say(mc, "/ec не открылся");
+                        toSpawnerOrSearch(); wait = 10;
+                    }
+                }
+                case SPAWNER -> {
+                    if (spawnerPos == null || !mc.world.getBlockState(spawnerPos).isOf(Blocks.SPAWNER)) {
+                        wait = spBroke ? 40 : 5;
+                        spawnerPos = null; st = St.SEARCH;
+                        return;
+                    }
+                    timeout++;
+                    Vec3d eye = mc.player.getEyePos();
+                    Vec3d c = Vec3d.ofCenter(spawnerPos);
+                    if (closest(new Box(spawnerPos), eye).squaredDistanceTo(eye) <= 4.2 * 4.2) {
+                        if (!spStopped) { baritone(mc, "#stop"); spStopped = true; }
+                        if (mainPick >= 0 && mc.player.getInventory().getSelectedSlot() != mainPick)
+                            mc.player.getInventory().setSelectedSlot(mainPick);
+                        lookAt(mc, c);
+                        Direction face = Direction.getFacing(eye.x - c.x, eye.y - c.y, eye.z - c.z);
+                        mc.interactionManager.updateBlockBreakingProgress(spawnerPos, face);
+                        mc.player.swingHand(Hand.MAIN_HAND);
+                        spBroke = true;
+                    } else if (!spPathed) {
+                        baritone(mc, "#goto " + spawnerPos.getX() + " " + spawnerPos.getY() + " " + spawnerPos.getZ());
+                        spPathed = true;
+                    }
+                    if (timeout > 900) { baritone(mc, "#stop"); spawnerPos = null; st = St.SEARCH; }
+                }
+                case EAT -> {
+                    if (eatStep == 0) {
+                        eatPrev = -1;
+                        if (!isFood(mc.player.getOffHandStack())) {
+                            int slot = -1;
+                            for (int i = 0; i < 9; i++)
+                                if (isFood(mc.player.getInventory().getStack(i))) { slot = i; break; }
+                            if (slot == -1) {
+                                cmd(mc, "hub");
+                                stopAll(mc, "еды нет, написал /hub, выключаюсь");
+                                return;
+                            }
+                            eatPrev = mc.player.getInventory().getSelectedSlot();
+                            mc.player.getInventory().setSelectedSlot(slot);
+                        }
+                        mc.options.useKey.setPressed(true);
+                        eatTicks = 0; eatStep = 1; wait = 3;
+                    } else {
+                        eatTicks++;
+                        if ((eatTicks > 6 && !mc.player.isUsingItem()) || eatTicks > 120) {
+                            mc.options.useKey.setPressed(false);
+                            if (eatPrev >= 0) mc.player.getInventory().setSelectedSlot(eatPrev);
+                            lastEat = tick; st = St.SEARCH; wait = 5;
+                        }
+                    }
+                }
+                case REPAIR -> {
+                    ItemStack p = mc.player.getInventory().getStack(mainPick);
+                    double d = dur(p);
+                    if (repStep == 0) {
+                        mc.player.getInventory().setSelectedSlot(mainPick);
+                        baritone(mc, "#mine " + ORES);
+                        repStep = 1; repBest = d; repLastGain = tick;
+                        return;
+                    }
+                    if (d >= PICK_OK) {
+                        baritone(mc, "#stop"); say(mc, "кирка починена");
+                        st = St.SEARCH; repStep = 0; return;
+                    }
+                    if (d > repBest + 0.002) { repBest = d; repLastGain = tick; }
+                    if (tick - repLastGain > 6000) {
+                        baritone(mc, "#stop");
+                        say(mc, "кирка не чинится (нет Mending?), иду дальше");
+                        repairBanUntil = tick + 24000; st = St.SEARCH; repStep = 0;
+                        return;
+                    }
+                    wait = 10;
+                }
+                case ESC -> {
+                    if (escStep == 0) {
+                        if (!escRepeat) cmd(mc, "sethome " + HOME_NAME);
+                        escStep = 1; wait = 40;
+                    } else if (escStep == 1) {
+                        cmd(mc, "home 1");
+                        escStep = 2; wait = 1200;
+                    } else if (escStep == 2) {
+                        cmd(mc, "home " + HOME_NAME);
+                        escStep = 3; wait = 120;
+                    } else {
+                        if (playerNear(mc)) { escRepeat = true; escStep = 1; wait = 20; }
+                        else { escRepeat = false; st = St.SEARCH; wait = 20; }
+                    }
+                }
+                case LEAVE -> {
+                    timeout++;
+                    if (Math.hypot(mc.player.getX() - leaveTo.getX(), mc.player.getZ() - leaveTo.getZ()) < 4 || timeout > 900) {
+                        baritone(mc, "#stop"); st = St.SEARCH; wait = 10;
+                    }
+                }
+            }
+        });
+    }
+                        }
