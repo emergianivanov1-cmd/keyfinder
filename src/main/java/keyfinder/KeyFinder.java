@@ -12,17 +12,26 @@ import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.block.BlockState;
 import net.minecraft.block.Blocks;
 import net.minecraft.block.ChestBlock;
+import net.minecraft.block.entity.BlockEntity;
+import net.minecraft.block.entity.ChestBlockEntity;
 import net.minecraft.block.enums.ChestType;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.DrawContext;
 import net.minecraft.client.gui.screen.ChatScreen;
 import net.minecraft.client.gui.screen.ingame.GenericContainerScreen;
+import net.minecraft.client.gui.screen.ingame.GrindstoneScreen;
+import net.minecraft.client.gui.screen.ingame.HandledScreen;
 import net.minecraft.client.sound.PositionedSoundInstance;
+import net.minecraft.command.CommandSource;
 import net.minecraft.component.DataComponentTypes;
+import net.minecraft.component.type.ItemEnchantmentsComponent;
+import net.minecraft.enchantment.Enchantments;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.effect.StatusEffectInstance;
 import net.minecraft.entity.effect.StatusEffects;
+import net.minecraft.entity.mob.HostileEntity;
 import net.minecraft.entity.vehicle.ChestMinecartEntity;
+import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.item.Items;
 import net.minecraft.network.packet.c2s.play.PlayerActionC2SPacket;
@@ -42,37 +51,28 @@ import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Vec3d;
 import net.minecraft.world.RaycastContext;
+import net.minecraft.world.chunk.WorldChunk;
 import org.lwjgl.glfw.GLFW;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
-import java.util.ArrayDeque;
-import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.HashSet;
-import java.util.List;
-import java.util.Map;
-import java.util.Set;
-import java.util.UUID;
+import java.util.*;
 
 public class KeyFinder implements ClientModInitializer {
 
     // ===== НАСТРОЙКИ =====
-    static final int TOGGLE_KEY = GLFW.GLFW_KEY_K; // вкл/выкл
-    static final int RESET_KEY = GLFW.GLFW_KEY_J;  // стереть память
-    static final int FULLBRIGHT_KEY = GLFW.GLFW_KEY_L;
-    static final int PLAYER_RADIUS = 65;
-    static final int STUCK_TICKS = 300; // 15 сек
-    static final float MIN_HP = 6.0f;   // 3 сердца: идём лечиться
-    static final float OK_HP = 18.0f;   // 9 сердец: возвращаемся
-    static final int TW = 124, TH = 18; // панель таймера
-    static final int IW = 104, IH = 16; // индикатор ВКЛ/ВЫКЛ
+    static final int PLAYER_RADIUS = 65, STUCK_TICKS = 300, MIN_EFF = 1;
+    static final float MIN_HP = 6.0f, OK_HP = 18.0f;      // 3 сердца: лечиться, 9 сердец: назад
+    static final double PICK_LOW = 0.15, PICK_OK = 0.75;  // запасная кирка: уходим на 15%, возвращаем на 75%
+    static final int TW = 124, TH = 18, IW = 104, IH = 16;
     static final String HOME_NAME = "kordi";
     static final String S_SEARCH = "Долбоёб, он ищет...";
     static final String S_GO = "Да блять, я иду к нему";
     static final String S_OPEN = "Гандон, я его уже открыл";
-    static final Set<net.minecraft.item.Item> TRASH = Set.of(
+    static final String[] ACTIONS = {"off_on", "fullbright", "reset", "grind"};
+    static final String[] ARROWS = {"↑", "↗", "→", "↘", "↓", "↙", "←", "↖"};
+    static final Set<Item> TRASH = Set.of(
         Items.COBBLESTONE, Items.STONE, Items.COBBLED_DEEPSLATE, Items.DEEPSLATE, Items.GRAVEL,
         Items.DIRT, Items.COARSE_DIRT, Items.ANDESITE, Items.DIORITE, Items.GRANITE,
         Items.TUFF, Items.NETHERRACK);
@@ -80,9 +80,10 @@ public class KeyFinder implements ClientModInitializer {
     static final int RED = 0xFFFF5555, YELLOW = 0xFFFFFF55, GREEN = 0xFF55FF55, GOLD = 0xFFFFAA00,
         AQUA = 0xFF55FFFF, WHITE = 0xFFFFFFFF, PURPLE = 0xFFFF55FF, BLUE = 0xFF5599FF;
 
-    enum St { SEARCH, GO, OPEN, LOOT, EC, SPAWNER, EAT, ESC, LEAVE, SWAP, SHORE, HEAL }
+    enum St { SEARCH, GO, OPEN, LOOT, EC, SPAWNER, EAT, ESC, LEAVE, SWAP, SHORE, HEAL, HIDE, SPARE, GRIND }
 
     record Notice(String text, int color, long until) {}
+    record Tgt(BlockPos pos, Entity ent, BlockPos sp, double d) {}
 
     static class Zone {
         BlockPos c; int r;
@@ -90,39 +91,61 @@ public class KeyFinder implements ClientModInitializer {
     }
 
     // ===== СОСТОЯНИЕ =====
-    static boolean enabled;
+    static boolean enabled, privHit, lootTook, pendingLoot, escRepeat, spPathed, spBroke, breakSeen, eatSwapped;
+    static boolean fullbright, healing, grindMode, spareMode, spareBack, wasDown;
     static St st = St.SEARCH;
-    static long tick;
-    static int wait, timeout, attempts;
+    static long tick, greenUntil, lastEat, lastPrivTick, stuckAt, lastProgress, returnAt, hideCool, spareFail,
+        exploreAt, workTicks, baseSecs;
+    static int wait, timeout, attempts, lootGuard, ecStep, ecGuard, escStep, eatStep, eatTicks, eatTries, healStep;
+    static int eatPrev = -1, mainPick = -1, spareSlot = -1;
+    static int glitch, swapStep, swapPrev, brkTicks, waterTicks, regoto, spPhase, spPrev, swimTicks, nullTicks;
+    static int spStep, hStep, sealTries, hideQuiet, gStep, gTries, gGuard, gSub, gEmpty, gNone, gCount;
+    static int statusColor = WHITE;
+    static int hudX = 6, hudY = 40, timerX = 6, timerY = 150, indX = 6, indY = 6, dragDX, dragDY, dragId;
+    static float eatPitch;
+    static String status = "", capture;
     static Entity tEnt;
-    static BlockPos tPos, spawnerPos, leaveTo, shoreTo;
-    static final Set<BlockPos> visBlocks = new HashSet<>();
-    static final Set<BlockPos> noSpawner = new HashSet<>();
+    static BlockPos tPos, spawnerPos, leaveTo, shoreTo, brkPos, hideStart, sealPos, gPos;
+    static Item gCur;
+    static Vec3d stuckPos = Vec3d.ZERO, lastPos = Vec3d.ZERO, exploreFrom = Vec3d.ZERO;
+    static int[] exploreTo;
+
+    static final Set<BlockPos> visBlocks = new HashSet<>(), noSpawner = new HashSet<>();
     static final Set<UUID> visEnts = new HashSet<>();
     static final Set<String> friends = new HashSet<>();
+    static final Set<Long> cells = new HashSet<>();
+    static final Set<Item> gTypes = new HashSet<>(), gBad = new HashSet<>();
     static final Map<String, Long> banned = new HashMap<>();
+    static final Map<BlockPos, BlockPos> spOf = new HashMap<>();
+    static final Map<String, Integer> binds = new LinkedHashMap<>(), KEYS = new LinkedHashMap<>();
+    static final Map<String, Boolean> bindDown = new HashMap<>();
     static final List<Zone> zones = new ArrayList<>();
-    static final ArrayDeque<BlockPos> trail = new ArrayDeque<>();
     static final List<Notice> notices = new ArrayList<>();
+    static final List<Tgt> tgts = new ArrayList<>();
+    static final ArrayDeque<BlockPos> trail = new ArrayDeque<>();
+    static final long[] cnt = new long[7], tot = new long[7]; // синие, зелёные, красные, др.ключи, гепл, чарка, эфф.
 
-    static int cBlue, cGreen, cRed, cOther, cGapple, cChapple;
-    static String status = "";
-    static int statusColor = WHITE;
-    static long greenUntil, lastEat, lastPrivTick, stuckAt, lastProgress, expTick, returnAt;
-    static boolean privHit, lootTook, pendingLoot, escRepeat, spPathed, spBroke, exploring, breakSeen;
-    static boolean eatSwapped, toggleDown, resetDown, fullbright, fbDown, healing;
-    static int lootGuard, ecStep, ecGuard, escStep, eatStep, eatTicks, eatPrev = -1, mainPick = -1, eatTries, healStep;
-    static int glitch, swapStep, swapPrev, brkTicks, waterTicks, regoto, spPhase, spPrev, swimTicks, nullTicks;
-    static float eatPitch;
-    static BlockPos brkPos;
-    static Vec3d stuckPos = Vec3d.ZERO, lastPos = Vec3d.ZERO, expPos = Vec3d.ZERO;
-
-    static int hudX = 6, hudY = 40, timerX = 6, timerY = 130, indX = 6, indY = 6, dragDX, dragDY, dragId;
-    static boolean wasDown;
+    static {
+        for (char ch = 'A'; ch <= 'Z'; ch++) KEYS.put(String.valueOf(ch), (int) ch);
+        for (int i = 0; i <= 9; i++) { KEYS.put(String.valueOf(i), 48 + i); KEYS.put("NUM" + i, 320 + i); }
+        for (int i = 1; i <= 12; i++) KEYS.put("F" + i, 289 + i);
+        KEYS.put("UP", 265); KEYS.put("DOWN", 264); KEYS.put("LEFT", 263); KEYS.put("RIGHT", 262);
+        KEYS.put("INSERT", 260); KEYS.put("DELETE", 261); KEYS.put("HOME", 268); KEYS.put("END", 269);
+        KEYS.put("PAGEUP", 266); KEYS.put("PAGEDOWN", 267);
+    }
 
     // ===== ПРЕДМЕТЫ =====
     static boolean isGapple(ItemStack s) { return s.isOf(Items.GOLDEN_APPLE); }
     static boolean isChapple(ItemStack s) { return s.isOf(Items.ENCHANTED_GOLDEN_APPLE); }
+
+    static boolean isEff(ItemStack s) {
+        if (!s.isOf(Items.ENCHANTED_BOOK)) return false;
+        ItemEnchantmentsComponent c = s.get(DataComponentTypes.STORED_ENCHANTMENTS);
+        if (c == null) return false;
+        for (var e : c.getEnchantments())
+            if (e.matchesKey(Enchantments.EFFICIENCY) && c.getLevel(e) >= MIN_EFF) return true;
+        return false;
+    }
 
     static int cardType(ItemStack s) {
         if (s.isEmpty()) return 0;
@@ -136,7 +159,7 @@ public class KeyFinder implements ClientModInitializer {
 
     static boolean want(ItemStack s) {
         if (s.isEmpty()) return false;
-        return isGapple(s) || isChapple(s) || cardType(s) > 0;
+        return isGapple(s) || isChapple(s) || cardType(s) > 0 || isEff(s);
     }
 
     static boolean isTrash(ItemStack s) { return !s.isEmpty() && TRASH.contains(s.getItem()); }
@@ -166,21 +189,44 @@ public class KeyFinder implements ClientModInitializer {
         return -1;
     }
 
-    // ===== УТИЛИТЫ =====
+    static double dur(ItemStack s) {
+        if (!s.isDamageable() || s.getMaxDamage() <= 0) return 1.0;
+        return 1.0 - s.getDamage() / (double) s.getMaxDamage();
+    }
+
+    // зачарованный предмет (книги не считаются, у них свой компонент)
+    static boolean enchanted(ItemStack s) {
+        ItemEnchantmentsComponent e = s.get(DataComponentTypes.ENCHANTMENTS);
+        return e != null && !e.isEmpty();
+    }
+
+    // что точим: зачарованное, без прочности (кирки и броня не трогаются)
+    static boolean grindable(ItemStack s) {
+        return !s.isEmpty() && !s.isDamageable() && !s.isOf(Items.ENCHANTED_BOOK)
+            && !gBad.contains(s.getItem()) && enchanted(s);
+    }
+
+    // что выкидываем: тот же вид, уже без зачарований
+    static boolean droppable(ItemStack s) {
+        return !s.isEmpty() && gTypes.contains(s.getItem()) && !gBad.contains(s.getItem())
+            && !s.isDamageable() && !enchanted(s);
+    }
+        // ===== УТИЛИТЫ =====
+    static Path cfg(String n) { return FabricLoader.getInstance().getConfigDir().resolve(n); }
+
     static void say(MinecraftClient mc, String m) {
         if (mc.player != null) mc.player.sendMessage(Text.literal("[KeyFinder] " + m), false);
     }
 
     static void log(String s) {
         try {
-            Files.writeString(FabricLoader.getInstance().getConfigDir().resolve("keyfinder_log.txt"),
+            Files.writeString(cfg("keyfinder_log.txt"),
                 java.time.LocalDateTime.now().withNano(0) + " " + s + System.lineSeparator(),
                 StandardOpenOption.CREATE, StandardOpenOption.APPEND);
         } catch (Exception ignored) {}
     }
 
-    static void baritone(MinecraftClient mc, String cmd) { mc.player.networkHandler.sendChatMessage(cmd); }
-
+    static void baritone(MinecraftClient mc, String c) { mc.player.networkHandler.sendChatMessage(c); }
     static void cmd(MinecraftClient mc, String c) { mc.player.networkHandler.sendChatCommand(c); }
 
     static void releaseKeys(MinecraftClient mc) {
@@ -213,60 +259,62 @@ public class KeyFinder implements ClientModInitializer {
         mc.player.setPitch((float) -Math.toDegrees(Math.atan2(dy, h)));
     }
 
-    // нет ли блоков между нами и целью
-    static boolean canSee(MinecraftClient mc, Vec3d to, boolean block) {
-        var hit = mc.world.raycast(new RaycastContext(
-            mc.player.getEyePos(), to,
-            block ? RaycastContext.ShapeType.OUTLINE : RaycastContext.ShapeType.COLLIDER,
-            RaycastContext.FluidHandling.NONE, mc.player));
-        if (hit.getType() == HitResult.Type.MISS) return true;
-        return block && tPos != null && hit.getBlockPos().equals(tPos);
+    // между нами и блоком нет других блоков
+    static boolean canSeeBlock(MinecraftClient mc, BlockPos p) {
+        var hit = mc.world.raycast(new RaycastContext(mc.player.getEyePos(), Vec3d.ofCenter(p),
+            RaycastContext.ShapeType.OUTLINE, RaycastContext.FluidHandling.NONE, mc.player));
+        return hit.getType() == HitResult.Type.MISS || hit.getBlockPos().equals(p);
+    }
+
+    static boolean reach(MinecraftClient mc, BlockPos p) {
+        Vec3d eye = mc.player.getEyePos();
+        return closest(new Box(p), eye).squaredDistanceTo(eye) <= 16.0 && canSeeBlock(mc, p);
     }
 
     static boolean inReach(MinecraftClient mc) {
         Vec3d eye = mc.player.getEyePos();
         if (tEnt != null) {
             Vec3d p = closest(tEnt.getBoundingBox(), eye);
-            return p.squaredDistanceTo(eye) <= 2.8 * 2.8 && canSee(mc, p, false);
+            if (p.squaredDistanceTo(eye) > 2.8 * 2.8) return false;
+            var hit = mc.world.raycast(new RaycastContext(eye, p, RaycastContext.ShapeType.COLLIDER,
+                RaycastContext.FluidHandling.NONE, mc.player));
+            return hit.getType() == HitResult.Type.MISS;
         }
-        if (tPos != null) {
-            return closest(new Box(tPos), eye).squaredDistanceTo(eye) <= 4.0 * 4.0
-                && canSee(mc, Vec3d.ofCenter(tPos), true);
-        }
-        return false;
+        return tPos != null && reach(mc, tPos);
+    }
+
+    static void useBlock(MinecraftClient mc, BlockPos p) {
+        Vec3d eye = mc.player.getEyePos(), c = Vec3d.ofCenter(p);
+        lookAt(mc, c);
+        Direction side = Direction.getFacing(eye.x - c.x, eye.y - c.y, eye.z - c.z);
+        mc.interactionManager.interactBlock(mc.player, Hand.MAIN_HAND, new BlockHitResult(c, side, p, false));
     }
 
     static void interact(MinecraftClient mc) {
-        Vec3d eye = mc.player.getEyePos();
         if (tEnt != null) {
-            Vec3d hit = closest(tEnt.getBoundingBox(), eye);
+            Vec3d hit = closest(tEnt.getBoundingBox(), mc.player.getEyePos());
             lookAt(mc, hit);
             mc.interactionManager.interactEntityAtLocation(mc.player, tEnt, new EntityHitResult(tEnt, hit), Hand.MAIN_HAND);
             mc.interactionManager.interactEntity(mc.player, tEnt, Hand.MAIN_HAND);
-        } else if (tPos != null) {
-            Vec3d c = Vec3d.ofCenter(tPos);
-            lookAt(mc, c);
-            Direction side = Direction.getFacing(eye.x - c.x, eye.y - c.y, eye.z - c.z);
-            mc.interactionManager.interactBlock(mc.player, Hand.MAIN_HAND, new BlockHitResult(c, side, tPos, false));
-        }
+        } else if (tPos != null) useBlock(mc, tPos);
     }
 
     static BlockPos goal() { return tEnt != null ? tEnt.getBlockPos() : tPos; }
 
-    // куда идти: на сам сундук сверху, иначе рядом с ним
-    static BlockPos approach(MinecraftClient mc) {
-        BlockPos g = goal();
-        if (g == null || tEnt != null) return g;
-        if (mc.world.getBlockState(g.up()).isAir()) return g.up();
+    static boolean air(MinecraftClient mc, BlockPos p) { return mc.world.getBlockState(p).isAir(); }
+
+    // куда встать рядом с блоком (сверху или сбоку)
+    static BlockPos near(MinecraftClient mc, BlockPos g, boolean upFirst) {
+        if (upFirst && air(mc, g.up())) return g.up();
         for (Direction d : Direction.Type.HORIZONTAL) {
             BlockPos n = g.offset(d);
-            if (mc.world.getBlockState(n).isAir() && mc.world.getBlockState(n.up()).isAir()) return n;
+            if (air(mc, n) && air(mc, n.up())) return n;
         }
         return g.up();
     }
 
     static void goTo(MinecraftClient mc) {
-        BlockPos g = approach(mc);
+        BlockPos g = tEnt != null ? goal() : near(mc, tPos, true);
         if (g != null) baritone(mc, "#goto " + g.getX() + " " + g.getY() + " " + g.getZ());
     }
 
@@ -326,7 +374,13 @@ public class KeyFinder implements ClientModInitializer {
         return false;
     }
 
-    // есть ли вода над целью (океан, озеро)
+    static boolean hostileNear(MinecraftClient mc, double r) {
+        for (Entity e : mc.world.getEntities())
+            if (e instanceof HostileEntity h && h.isAlive() && h.distanceTo(mc.player) <= r) return true;
+        return false;
+    }
+
+    // над целью есть вода (океан, озеро)
     static boolean waterAbove(MinecraftClient mc, BlockPos p) {
         for (int dy = 1; dy <= 64; dy++) {
             BlockPos q = p.up(dy);
@@ -335,7 +389,84 @@ public class KeyFinder implements ClientModInitializer {
         }
         return false;
     }
-        // ближайший берег (твёрдый блок с воздухом над ним)
+
+    // чем копаем: запасная кирка или основная
+    static int digSlot() { return spareMode ? spareSlot : mainPick; }
+
+    static int findSpare(MinecraftClient mc) {
+        for (int i = 0; i < 9; i++) {
+            if (i == mainPick) continue;
+            ItemStack s = mc.player.getInventory().getStack(i);
+            if (s.isIn(ItemTags.PICKAXES) && s.isDamageable() && s.getMaxDamage() - s.getDamage() > 30) return i;
+        }
+        return -1;
+    }
+
+    static int trashHotbar(MinecraftClient mc) {
+        for (int i = 0; i < 9; i++) if (isTrash(mc.player.getInventory().getStack(i))) return i;
+        return -1;
+            }
+        // ===== ПОИСК ЦЕЛЕЙ =====
+    // все непосещённые вагонетки и сундуки у спавнера в прогруженной зоне, ближайшие первыми
+    static void scan(MinecraftClient mc) {
+        tgts.clear();
+        Vec3d me = pos(mc);
+        for (Entity e : mc.world.getEntities()) {
+            if (!(e instanceof ChestMinecartEntity) || visEnts.contains(e.getUuid())) continue;
+            if (isBanned("e" + e.getUuid()) || inZone(e.getBlockPos())) continue;
+            tgts.add(new Tgt(e.getBlockPos(), e, findSpawner(mc, e.getBlockPos(), 8), Math.sqrt(e.squaredDistanceTo(me))));
+        }
+        int cx = mc.player.getBlockX() >> 4, cz = mc.player.getBlockZ() >> 4;
+        for (int dx = -10; dx <= 10; dx++)
+            for (int dz = -10; dz <= 10; dz++) {
+                WorldChunk ch = mc.world.getChunkManager().getWorldChunk(cx + dx, cz + dz);
+                if (ch == null) continue;
+                for (BlockEntity be : ch.getBlockEntities().values()) {
+                    if (!(be instanceof ChestBlockEntity)) continue;
+                    BlockPos q = be.getPos();
+                    if (visBlocks.contains(q) || noSpawner.contains(q) || isBanned("b" + q.asLong()) || inZone(q)) continue;
+                    BlockPos sp = spOf.get(q);
+                    if (sp == null) {
+                        sp = findSpawner(mc, q, 5);
+                        if (sp == null) { noSpawner.add(q.toImmutable()); continue; }
+                        spOf.put(q.toImmutable(), sp);
+                    }
+                    tgts.add(new Tgt(q.toImmutable(), null, sp, Math.sqrt(Vec3d.ofCenter(q).squaredDistanceTo(me))));
+                }
+            }
+        tgts.sort(Comparator.comparingDouble(Tgt::d));
+    }
+
+    // умное исследование: карта клеток 64x64, идём в ближайшую непосещённую
+    static long cellKey(int cx, int cz) { return ((long) cx << 32) ^ (cz & 0xffffffffL); }
+    static int cellOf(double v) { return Math.floorDiv((int) Math.floor(v), 64); }
+
+    static void explore(MinecraftClient mc) {
+        Vec3d me = pos(mc);
+        int cx = cellOf(me.x), cz = cellOf(me.z);
+        cells.add(cellKey(cx, cz));
+        if (exploreTo != null) {
+            double d = Math.hypot(me.x - (exploreTo[0] * 64 + 32), me.z - (exploreTo[1] * 64 + 32));
+            boolean stuck = tick - exploreAt > 200 && me.distanceTo(exploreFrom) < 3.0;
+            if (d > 12 && tick - exploreAt < 3000 && !stuck) return;
+            cells.add(cellKey(exploreTo[0], exploreTo[1]));
+            exploreTo = null;
+        }
+        for (int r = 1; r <= 12 && exploreTo == null; r++) {
+            double bd = Double.MAX_VALUE;
+            for (int dx = -r; dx <= r; dx++)
+                for (int dz = -r; dz <= r; dz++) {
+                    if (Math.max(Math.abs(dx), Math.abs(dz)) != r || cells.contains(cellKey(cx + dx, cz + dz))) continue;
+                    double d = dx * dx + dz * dz;
+                    if (d < bd) { bd = d; exploreTo = new int[]{cx + dx, cz + dz}; }
+                }
+        }
+        if (exploreTo == null) { cells.clear(); return; }
+        exploreAt = tick; exploreFrom = me;
+        baritone(mc, "#goto " + (exploreTo[0] * 64 + 32) + " " + (exploreTo[1] * 64 + 32));
+    }
+
+    // ближайший берег (твёрдый блок с воздухом над ним)
     static BlockPos findShore(MinecraftClient mc) {
         BlockPos me = mc.player.getBlockPos();
         BlockPos best = null;
@@ -345,7 +476,7 @@ public class KeyFinder implements ClientModInitializer {
                 for (int y = me.getY() + 8; y >= me.getY() - 10; y--) {
                     BlockPos p = new BlockPos(me.getX() + dx, y, me.getZ() + dz);
                     if (mc.world.getBlockState(p).getCollisionShape(mc.world, p).isEmpty()) continue;
-                    if (!mc.world.getBlockState(p.up()).isAir() || !mc.world.getBlockState(p.up(2)).isAir()) continue;
+                    if (!air(mc, p.up()) || !air(mc, p.up(2))) continue;
                     double d = dx * dx + dz * dz + (y - me.getY()) * (y - me.getY());
                     if (d < bd) { bd = d; best = p; }
                     break;
@@ -376,23 +507,56 @@ public class KeyFinder implements ClientModInitializer {
         return true;
     }
 
-    // ===== СТАТИСТИКА / УВЕДОМЛЕНИЯ =====
-    static void resetStats() {
-        cBlue = cGreen = cRed = cOther = cGapple = cChapple = 0;
-        notices.clear();
+    // ===== СТАТИСТИКА =====
+    static String fmt(long[] v) {
+        return "синие " + v[0] + ", зелёные " + v[1] + ", красные " + v[2] + ", др.ключи " + v[3]
+            + ", гепл " + v[4] + ", чарка " + v[5] + ", эфф. " + v[6];
     }
+
+    static String hm(long secs) { return (secs / 3600) + " ч " + (secs / 60 % 60) + " м"; }
+
+    static void showStats(MinecraftClient mc) {
+        say(mc, "Сессия: " + fmt(cnt) + ", время " + hm(workTicks / 20));
+        say(mc, "Всего: " + fmt(tot) + ", время " + hm(baseSecs + workTicks / 20));
+    }
+
+    static void saveStats() {
+        try {
+            StringBuilder sb = new StringBuilder();
+            for (long v : tot) sb.append(v).append(',');
+            sb.append(baseSecs + workTicks / 20);
+            Files.writeString(cfg("keyfinder_stats.txt"), sb.toString());
+        } catch (Exception ignored) {}
+    }
+
+    static void loadStats() {
+        try {
+            String[] p = Files.readString(cfg("keyfinder_stats.txt")).trim().split(",");
+            for (int i = 0; i < 7 && i < p.length; i++) tot[i] = Long.parseLong(p[i]);
+            if (p.length > 7) baseSecs = Long.parseLong(p[7]);
+        } catch (Exception ignored) {}
+    }
+
+    static void endSession() { baseSecs += workTicks / 20; workTicks = 0; saveStats(); }
+
+    static void resetStats() { Arrays.fill(cnt, 0); gCount = 0; notices.clear(); }
 
     static void notice(String t, int c, long ms) { notices.add(new Notice(t, c, System.currentTimeMillis() + ms)); }
 
     static void recordLoot(MinecraftClient mc, ItemStack s, int n) {
         String name = s.getName().getString();
-        int t = cardType(s);
-        if (isChapple(s)) { cChapple += n; notice("Нашёл ЧАРКУ x" + n, PURPLE, 10000); }
-        else if (isGapple(s)) { cGapple += n; notice("Нашёл ГЕПЛ x" + n, GOLD, 10000); }
-        else if (t == 1) { cBlue += n; notice("Нашёл СИНЮЮ ключ-карту x" + n, BLUE, 10000); }
-        else if (t == 2) { cGreen += n; notice("Нашёл ЗЕЛЁНУЮ ключ-карту x" + n, GREEN, 10000); }
-        else if (t == 3) { cRed += n; notice("Нашёл КРАСНУЮ ключ-карту x" + n, RED, 10000); }
-        else { cOther += n; notice("Нашёл: " + name + " x" + n, AQUA, 10000); }
+        int t = cardType(s), i, col;
+        String msg;
+        if (isEff(s)) { i = 6; msg = "КНИГУ НА ЭФФЕКТИВНОСТЬ"; col = AQUA; }
+        else if (isChapple(s)) { i = 5; msg = "ЧАРКУ"; col = PURPLE; }
+        else if (isGapple(s)) { i = 4; msg = "ГЕПЛ"; col = GOLD; }
+        else if (t == 1) { i = 0; msg = "СИНЮЮ ключ-карту"; col = BLUE; }
+        else if (t == 2) { i = 1; msg = "ЗЕЛЁНУЮ ключ-карту"; col = GREEN; }
+        else if (t == 3) { i = 2; msg = "КРАСНУЮ ключ-карту"; col = RED; }
+        else { i = 3; msg = name; col = AQUA; }
+        cnt[i] += n; tot[i] += n;
+        saveStats();
+        notice("Нашёл " + msg + " x" + n, col, 10000);
         log(name + " x" + n + (tPos != null ? " @ " + tPos.toShortString() : ""));
         mc.getSoundManager().play(PositionedSoundInstance.master(SoundEvents.ENTITY_PLAYER_LEVELUP, 1.0F, 1.0F));
     }
@@ -410,13 +574,15 @@ public class KeyFinder implements ClientModInitializer {
             case LEAVE -> { status = "Приват, ухожу"; statusColor = RED; }
             case SHORE -> { status = "Тону, плыву к берегу"; statusColor = RED; }
             case HEAL -> { status = "Лечусь на спавне"; statusColor = AQUA; }
+            case HIDE -> { status = "Прячусь от мобов"; statusColor = RED; }
+            case SPARE -> { status = "Меняю кирку"; statusColor = YELLOW; }
+            case GRIND -> { status = "Точу печки на опыт"; statusColor = AQUA; }
         }
-    }
-
-    // ===== КОМАНДЫ =====
+                }
+        // ===== КОМАНДЫ =====
     static void stopAll(MinecraftClient mc, String msg) {
-        enabled = false;
-        healing = false;
+        if (enabled) endSession();
+        enabled = false; healing = false; grindMode = false;
         if (mc.player != null) { baritone(mc, "#stop"); say(mc, msg); }
         releaseKeys(mc);
         log("СТОП: " + msg);
@@ -442,22 +608,109 @@ public class KeyFinder implements ClientModInitializer {
         }
     }
 
+    static String alias(String s) {
+        s = s.toLowerCase();
+        return switch (s) {
+            case "toggle", "on_off", "onoff", "off_on" -> "off_on";
+            case "fb", "fullbrith", "fullbright" -> "fullbright";
+            default -> s;
+        };
+    }
+
+    static String keyName(int code) {
+        for (var e : KEYS.entrySet()) if (e.getValue() == code) return e.getKey();
+        return "?" + code;
+    }
+
+    static void bindCmd(MinecraftClient mc, String[] a) {
+        String sub = a.length > 1 ? a[1] : "";
+        String act = a.length > 2 ? alias(a[2]) : "";
+        switch (sub) {
+            case "add" -> {
+                if (!Arrays.asList(ACTIONS).contains(act)) { say(mc, "действия: " + String.join(", ", ACTIONS)); return; }
+                if (a.length > 3) {
+                    Integer k = KEYS.get(a[3].toUpperCase());
+                    if (k == null) { say(mc, "нет такой клавиши, жми Tab"); return; }
+                    binds.put(act, k); saveBinds();
+                    say(mc, act + " = " + a[3].toUpperCase());
+                } else {
+                    capture = act;
+                    say(mc, "жми любую клавишу для " + act + " (Esc - отмена)");
+                }
+            }
+            case "remove" -> { binds.remove(act); saveBinds(); say(mc, "бинд убран: " + act); }
+            case "list" -> {
+                if (binds.isEmpty()) say(mc, "биндов нет");
+                for (var e : binds.entrySet()) say(mc, e.getKey() + " = " + keyName(e.getValue()));
+            }
+            default -> say(mc, "bind add <действие> [клавиша] / bind remove <действие> / bind list");
+        }
+    }
+
+    static void toggleFb(MinecraftClient mc) {
+        fullbright = !fullbright;
+        if (!fullbright) mc.player.removeStatusEffect(StatusEffects.NIGHT_VISION);
+        say(mc, "фулбрайт " + (fullbright ? "ВКЛ" : "ВЫКЛ"));
+    }
+
+    static void runAction(MinecraftClient mc, String a) {
+        switch (a) {
+            case "off_on" -> handle(enabled ? "stop" : "start");
+            case "fullbright" -> toggleFb(mc);
+            case "reset" -> handle("reset");
+            case "grind" -> handle("grind");
+            default -> {}
+        }
+    }
+
+    static void pollBinds(MinecraftClient mc) {
+        long wh = mc.getWindow().getHandle();
+        if (capture != null) {
+            if (GLFW.glfwGetKey(wh, GLFW.GLFW_KEY_ESCAPE) == GLFW.GLFW_PRESS) { capture = null; say(mc, "отмена"); return; }
+            for (var e : KEYS.entrySet())
+                if (GLFW.glfwGetKey(wh, e.getValue()) == GLFW.GLFW_PRESS) {
+                    binds.put(capture, e.getValue()); saveBinds();
+                    say(mc, capture + " = " + e.getKey());
+                    bindDown.put(capture, true);
+                    capture = null;
+                    return;
+                }
+            return;
+        }
+        for (var e : binds.entrySet()) {
+            boolean d = GLFW.glfwGetKey(wh, e.getValue()) == GLFW.GLFW_PRESS;
+            boolean was = bindDown.getOrDefault(e.getKey(), false);
+            bindDown.put(e.getKey(), d);
+            if (d && !was) { runAction(mc, e.getKey()); break; }
+        }
+    }
+
+    static void startGrind(MinecraftClient mc) {
+        if (grindMode) { stopAll(mc, "точило ВЫКЛ"); return; }
+        if (!enabled) handle("start");
+        grindMode = true; gPos = null; gStep = 0; gTries = 0; gNone = 0;
+        gBad.clear(); gTypes.clear();
+        baritone(mc, "#stop");
+        releaseKeys(mc);
+        st = St.GRIND;
+        say(mc, "точу печки на опыт (повтори бинд, чтобы выключить)");
+    }
+
     static void handle(String... a) {
         MinecraftClient mc = MinecraftClient.getInstance();
         if (mc.player == null) return;
-        String arg = a.length > 0 ? a[0] : "";
-        switch (arg) {
+        switch (a.length > 0 ? a[0] : "") {
             case "start" -> {
                 resetStats();
-                enabled = true; st = St.SEARCH; wait = 0; privHit = false; escRepeat = false;
-                exploring = false; pendingLoot = false; lootTook = false; swimTicks = 0; shoreTo = null;
-                healing = false;
-                trail.clear();
+                enabled = true; grindMode = false; st = St.SEARCH; wait = 0; privHit = false; escRepeat = false;
+                pendingLoot = false; lootTook = false; swimTicks = 0; shoreTo = null; healing = false;
+                exploreTo = null; spareMode = false; workTicks = 0; hideCool = 0; trail.clear();
                 int sel = mc.player.getInventory().getSelectedSlot();
                 mainPick = -1;
                 if (mc.player.getInventory().getStack(sel).isIn(ItemTags.PICKAXES)) mainPick = sel;
                 else for (int i = 0; i < 9; i++)
                     if (mc.player.getInventory().getStack(i).isIn(ItemTags.PICKAXES)) { mainPick = i; break; }
+                mc.options.pauseOnLostFocus = false;
                 baritone(mc, "#set allowBreak true");
                 baritone(mc, "#set allowPlace true");
                 baritone(mc, "#set assumeWalkOnWater false");
@@ -467,10 +720,14 @@ public class KeyFinder implements ClientModInitializer {
             case "stop" -> stopAll(mc, "ВЫКЛ");
             case "reset" -> {
                 visBlocks.clear(); visEnts.clear(); banned.clear(); zones.clear(); noSpawner.clear();
+                spOf.clear(); cells.clear(); exploreTo = null;
                 say(mc, "память очищена");
             }
+            case "stats" -> showStats(mc);
+            case "grind" -> startGrind(mc);
             case "friend" -> friendCmd(mc, a);
-            default -> say(mc, "команды: start, stop, reset, friend add/remove/list");
+            case "bind" -> bindCmd(mc, a);
+            default -> say(mc, "команды: start, stop, reset, stats, grind, friend ..., bind ...");
         }
     }
 
@@ -573,10 +830,16 @@ public class KeyFinder implements ClientModInitializer {
             }
         } else { brkTicks = 0; brkPos = null; }
         return false;
-    }
+        }
         // ===== HUD =====
     static boolean inBox(double mx, double my, int x, int y, int w, int h) {
         return mx >= x && mx <= x + w && my >= y && my <= y + h;
+    }
+
+    static String arrow(MinecraftClient mc, BlockPos p) {
+        double dx = p.getX() + 0.5 - mc.player.getX(), dz = p.getZ() + 0.5 - mc.player.getZ();
+        double rel = MathHelper.wrapDegrees(Math.toDegrees(Math.atan2(-dx, dz)) - mc.player.getYaw());
+        return ARROWS[Math.floorMod((int) Math.round(rel / 45.0), 8)];
     }
 
     static void renderHud(DrawContext ctx, MinecraftClient mc) {
@@ -585,9 +848,10 @@ public class KeyFinder implements ClientModInitializer {
         int sw = ctx.getScaledWindowWidth(), sh = ctx.getScaledWindowHeight();
         boolean chat = mc.currentScreen instanceof ChatScreen;
 
-        String[] lines = {"KeyFinder", "Синие: " + cBlue, "Зелёные: " + cGreen, "Красные: " + cRed,
-            "Прочие ключи: " + cOther, "Гепл: " + cGapple, "Чарка: " + cChapple};
-        int[] cols = {GOLD, BLUE, GREEN, RED, WHITE, GOLD, PURPLE};
+        String[] lines = {"KeyFinder", "Синие: " + cnt[0], "Зелёные: " + cnt[1], "Красные: " + cnt[2],
+            "Прочие ключи: " + cnt[3], "Гепл: " + cnt[4], "Чарка: " + cnt[5], "Эффективность: " + cnt[6],
+            "Точило: " + gCount};
+        int[] cols = {GOLD, BLUE, GREEN, RED, WHITE, GOLD, PURPLE, AQUA, AQUA};
         int pw = 118, ph = lines.length * 11 + 6;
         boolean timerOn = enabled && st == St.ESC && escStep >= 2;
 
@@ -597,13 +861,9 @@ public class KeyFinder implements ClientModInitializer {
             double my = mc.mouse.getY() * win.getScaledHeight() / (double) win.getHeight();
             boolean down = GLFW.glfwGetMouseButton(win.getHandle(), GLFW.GLFW_MOUSE_BUTTON_LEFT) == GLFW.GLFW_PRESS;
             if (down && !wasDown) {
-                if (inBox(mx, my, hudX, hudY, pw, ph)) {
-                    dragId = 1; dragDX = (int) mx - hudX; dragDY = (int) my - hudY;
-                } else if (inBox(mx, my, timerX, timerY, TW, TH)) {
-                    dragId = 2; dragDX = (int) mx - timerX; dragDY = (int) my - timerY;
-                } else if (inBox(mx, my, indX, indY, IW, IH)) {
-                    dragId = 3; dragDX = (int) mx - indX; dragDY = (int) my - indY;
-                }
+                if (inBox(mx, my, hudX, hudY, pw, ph)) { dragId = 1; dragDX = (int) mx - hudX; dragDY = (int) my - hudY; }
+                else if (inBox(mx, my, timerX, timerY, TW, TH)) { dragId = 2; dragDX = (int) mx - timerX; dragDY = (int) my - timerY; }
+                else if (inBox(mx, my, indX, indY, IW, IH)) { dragId = 3; dragDX = (int) mx - indX; dragDY = (int) my - indY; }
             }
             if (dragId == 1 && down) {
                 hudX = MathHelper.clamp((int) mx - dragDX, 0, sw - pw);
@@ -635,7 +895,7 @@ public class KeyFinder implements ClientModInitializer {
             ny += 12;
         }
 
-        // индикатор ВКЛ / ВЫКЛ (всегда виден)
+        // индикатор ВКЛ / ВЫКЛ
         ctx.fill(indX, indY, indX + IW, indY + IH, 0xAA000000);
         ctx.drawTextWithShadow(tr, "KeyFinder: " + (enabled ? "ВКЛ" : "ВЫКЛ"), indX + 5, indY + 4, enabled ? GREEN : RED);
 
@@ -645,6 +905,20 @@ public class KeyFinder implements ClientModInitializer {
         for (int i = 0; i < lines.length; i++)
             ctx.drawTextWithShadow(tr, lines[i], hudX + 5, hudY + 4 + i * 11, cols[i]);
         if (chat) ctx.drawTextWithShadow(tr, "тяни мышкой", hudX, hudY + ph + 2, 0xFFAAAAAA);
+
+        // подсветка: непосещённые цели со стрелкой и расстоянием
+        if (enabled && !tgts.isEmpty()) {
+            int ty = hudY + ph + 16, n = 0;
+            Vec3d me = pos(mc);
+            for (Tgt t : tgts) {
+                if (n++ >= 6) break;
+                int d = (int) Math.sqrt(Vec3d.ofCenter(t.pos()).squaredDistanceTo(me));
+                int col = d <= 20 ? GREEN : d <= 40 ? YELLOW : RED;
+                ctx.drawTextWithShadow(tr, arrow(mc, t.pos()) + " " + d + "м " + (t.ent() != null ? "вагонетка" : "сундук"),
+                    hudX + 2, ty, col);
+                ty += 11;
+            }
+        }
 
         if (timerOn || chat) {
             String tt;
@@ -656,19 +930,16 @@ public class KeyFinder implements ClientModInitializer {
         }
     }
 
-    // ===== КОНФИГ И ДРУЗЬЯ =====
-    static Path cfgPath() { return FabricLoader.getInstance().getConfigDir().resolve("keyfinder.txt"); }
-    static Path friendsPath() { return FabricLoader.getInstance().getConfigDir().resolve("keyfinder_friends.txt"); }
-
+    // ===== КОНФИГ =====
     static void saveHud() {
         try {
-            Files.writeString(cfgPath(), hudX + "," + hudY + "," + timerX + "," + timerY + "," + indX + "," + indY);
+            Files.writeString(cfg("keyfinder.txt"), hudX + "," + hudY + "," + timerX + "," + timerY + "," + indX + "," + indY);
         } catch (Exception ignored) {}
     }
 
     static void loadHud() {
         try {
-            String[] p = Files.readString(cfgPath()).trim().split(",");
+            String[] p = Files.readString(cfg("keyfinder.txt")).trim().split(",");
             hudX = Integer.parseInt(p[0]); hudY = Integer.parseInt(p[1]);
             if (p.length >= 4) { timerX = Integer.parseInt(p[2]); timerY = Integer.parseInt(p[3]); }
             if (p.length >= 6) { indX = Integer.parseInt(p[4]); indY = Integer.parseInt(p[5]); }
@@ -676,19 +947,41 @@ public class KeyFinder implements ClientModInitializer {
     }
 
     static void saveFriends() {
-        try { Files.write(friendsPath(), friends); } catch (Exception ignored) {}
+        try { Files.write(cfg("keyfinder_friends.txt"), friends); } catch (Exception ignored) {}
     }
 
     static void loadFriends() {
         try {
-            for (String l : Files.readAllLines(friendsPath()))
+            for (String l : Files.readAllLines(cfg("keyfinder_friends.txt")))
                 if (!l.isBlank()) friends.add(l.trim().toLowerCase());
         } catch (Exception ignored) {}
+    }
+
+    static void saveBinds() {
+        try {
+            List<String> l = new ArrayList<>();
+            for (var e : binds.entrySet()) l.add(e.getKey() + "=" + e.getValue());
+            Files.write(cfg("keyfinder_binds.txt"), l);
+        } catch (Exception ignored) {}
+    }
+
+    static void loadBinds() {
+        binds.put("off_on", GLFW.GLFW_KEY_K);
+        binds.put("fullbright", GLFW.GLFW_KEY_L);
+        binds.put("reset", GLFW.GLFW_KEY_J);
+        binds.put("grind", GLFW.GLFW_KEY_G);
+        try {
+            List<String> ls = Files.readAllLines(cfg("keyfinder_binds.txt"));
+            binds.clear();
+            for (String l : ls) {
+                String[] p = l.split("=");
+                if (p.length == 2 && Arrays.asList(ACTIONS).contains(p[0])) binds.put(p[0], Integer.parseInt(p[1].trim()));
             }
+        } catch (Exception ignored) {}
+                }
         // ===== ИНИЦИАЛИЗАЦИЯ =====
     public void onInitializeClient() {
-        loadHud();
-        loadFriends();
+        loadHud(); loadFriends(); loadBinds(); loadStats();
 
         ClientSendMessageEvents.ALLOW_CHAT.register(msg -> {
             String m = msg.trim();
@@ -705,28 +998,34 @@ public class KeyFinder implements ClientModInitializer {
         ClientCommandRegistrationCallback.EVENT.register((dispatcher, registryAccess) ->
             dispatcher.register(ClientCommandManager.literal("keyfinder")
                 .then(ClientCommandManager.argument("action", StringArgumentType.word())
-                    .executes(ctx -> {
-                        handle(StringArgumentType.getString(ctx, "action"));
-                        return 1;
-                    }))
+                    .suggests((ctx, b) -> CommandSource.suggestMatching(new String[]{"start", "stop", "reset", "stats", "grind"}, b))
+                    .executes(ctx -> { handle(StringArgumentType.getString(ctx, "action")); return 1; }))
                 .then(ClientCommandManager.literal("friend")
                     .then(ClientCommandManager.literal("add")
                         .then(ClientCommandManager.argument("name", StringArgumentType.word())
-                            .executes(ctx -> {
-                                handle("friend", "add", StringArgumentType.getString(ctx, "name"));
-                                return 1;
-                            })))
+                            .executes(ctx -> { handle("friend", "add", StringArgumentType.getString(ctx, "name")); return 1; })))
                     .then(ClientCommandManager.literal("remove")
                         .then(ClientCommandManager.argument("name", StringArgumentType.word())
-                            .executes(ctx -> {
-                                handle("friend", "remove", StringArgumentType.getString(ctx, "name"));
-                                return 1;
-                            })))
+                            .executes(ctx -> { handle("friend", "remove", StringArgumentType.getString(ctx, "name")); return 1; })))
                     .then(ClientCommandManager.literal("list")
-                        .executes(ctx -> {
-                            handle("friend", "list");
-                            return 1;
-                        })))));
+                        .executes(ctx -> { handle("friend", "list"); return 1; })))
+                .then(ClientCommandManager.literal("bind")
+                    .then(ClientCommandManager.literal("add")
+                        .then(ClientCommandManager.argument("act", StringArgumentType.word())
+                            .suggests((ctx, b) -> CommandSource.suggestMatching(ACTIONS, b))
+                            .executes(ctx -> { handle("bind", "add", StringArgumentType.getString(ctx, "act")); return 1; })
+                            .then(ClientCommandManager.argument("key", StringArgumentType.word())
+                                .suggests((ctx, b) -> CommandSource.suggestMatching(KEYS.keySet(), b))
+                                .executes(ctx -> {
+                                    handle("bind", "add", StringArgumentType.getString(ctx, "act"), StringArgumentType.getString(ctx, "key"));
+                                    return 1;
+                                }))))
+                    .then(ClientCommandManager.literal("remove")
+                        .then(ClientCommandManager.argument("act", StringArgumentType.word())
+                            .suggests((ctx, b) -> CommandSource.suggestMatching(ACTIONS, b))
+                            .executes(ctx -> { handle("bind", "remove", StringArgumentType.getString(ctx, "act")); return 1; })))
+                    .then(ClientCommandManager.literal("list")
+                        .executes(ctx -> { handle("bind", "list"); return 1; })))));
 
         // приват (WorldGuard): "Hey! Sorry, but you can't break that block here."
         ClientReceiveMessageEvents.GAME.register((msg, overlay) -> {
@@ -742,41 +1041,30 @@ public class KeyFinder implements ClientModInitializer {
 
         ClientTickEvents.END_CLIENT_TICK.register(mc -> {
             tick++;
-            if (tick % 6000 == 0) noSpawner.clear();
+            if (tick % 6000 == 0) { noSpawner.clear(); saveStats(); }
 
             // вылетели с сервера больше чем на 5 секунд: выключаемся
             if (mc.player == null || mc.world == null) {
-                if (enabled && ++nullTicks > 100) { enabled = false; healing = false; }
+                if (enabled && ++nullTicks > 100) { endSession(); enabled = false; healing = false; grindMode = false; }
             } else nullTicks = 0;
 
-            // бинды: K вкл/выкл, J стереть память, L фулбрайт
-            if (mc.player != null && mc.currentScreen == null) {
-                long wh = mc.getWindow().getHandle();
-                boolean k = GLFW.glfwGetKey(wh, TOGGLE_KEY) == GLFW.GLFW_PRESS;
-                if (k && !toggleDown) handle(enabled ? "stop" : "start");
-                toggleDown = k;
-                boolean r = GLFW.glfwGetKey(wh, RESET_KEY) == GLFW.GLFW_PRESS;
-                if (r && !resetDown) handle("reset");
-                resetDown = r;
-                boolean f = GLFW.glfwGetKey(wh, FULLBRIGHT_KEY) == GLFW.GLFW_PRESS;
-                if (f && !fbDown) {
-                    fullbright = !fullbright;
-                    if (!fullbright) mc.player.removeStatusEffect(StatusEffects.NIGHT_VISION);
-                    say(mc, "фулбрайт " + (fullbright ? "ВКЛ" : "ВЫКЛ"));
-                }
-                fbDown = f;
-            }
-            if (mc.player != null && fullbright && tick % 40 == 0
-                && !mc.player.hasStatusEffect(StatusEffects.NIGHT_VISION)) {
+            if (mc.player != null && mc.currentScreen == null) pollBinds(mc);
+            if (mc.player != null && fullbright && tick % 40 == 0 && !mc.player.hasStatusEffect(StatusEffects.NIGHT_VISION))
                 mc.player.addStatusEffect(new StatusEffectInstance(StatusEffects.NIGHT_VISION, 1000000, 0, false, false));
-            }
 
             if (!enabled || mc.player == null || mc.world == null || mc.interactionManager == null) return;
             if (!mc.player.isAlive()) { stopAll(mc, "умер, выключаюсь"); return; }
+            workTicks++;
             updateStatus();
             if (mc.player.isTouchingWater()) swimTicks++; else swimTicks = 0;
+            if (tick % 20 == 0 && !grindMode) scan(mc);
+            if (tick % 40 == 0) {
+                trail.addLast(mc.player.getBlockPos());
+                if (trail.size() > 25) trail.removeFirst();
+                cells.add(cellKey(cellOf(mc.player.getX()), cellOf(mc.player.getZ())));
+            }
 
-            // защита: мало здоровья -> /sethome kordi, /spawn, ждём, /home kordi
+            // мало здоровья: /sethome kordi, /spawn, ждём, /home kordi
             if (!healing && st != St.ESC && st != St.SHORE && mc.player.getHealth() <= MIN_HP) {
                 baritone(mc, "#stop");
                 releaseKeys(mc);
@@ -786,9 +1074,9 @@ public class KeyFinder implements ClientModInitializer {
                 say(mc, "мало HP, иду лечиться на /spawn");
                 return;
             }
-            // защита: кирка почти сломана
-            if (tick % 20 == 0 && mainPick >= 0) {
-                ItemStack pk = mc.player.getInventory().getStack(mainPick);
+            // кирка почти сломана и запасной нет
+            if (tick % 20 == 0 && digSlot() >= 0) {
+                ItemStack pk = mc.player.getInventory().getStack(digSlot());
                 if (pk.isIn(ItemTags.PICKAXES) && pk.isDamageable() && pk.getMaxDamage() - pk.getDamage() <= 20) {
                     cmd(mc, "home 1");
                     stopAll(mc, "кирка почти сломана, /home 1, выключаюсь");
@@ -796,81 +1084,76 @@ public class KeyFinder implements ClientModInitializer {
                 }
             }
 
-            if (tick % 40 == 0) {
-                trail.addLast(mc.player.getBlockPos());
-                if (trail.size() > 25) trail.removeFirst();
-            }
-            if (mc.currentScreen != null && st != St.OPEN && st != St.LOOT && st != St.EC) return;
+            // ждём только если открыт инвентарь или контейнер; меню паузы и чат не мешают
+            boolean uiBusy = mc.currentScreen instanceof HandledScreen<?>;
+            if (uiBusy && st != St.OPEN && st != St.LOOT && st != St.EC && st != St.GRIND) return;
             if (wait > 0) { wait--; return; }
 
-            if (mc.currentScreen == null) {
-                if (privHit && !healing && st != St.ESC && st != St.EAT && st != St.LEAVE && st != St.SHORE) {
+            if (!uiBusy) {
+                if (privHit && !healing && st != St.ESC && st != St.EAT && st != St.LEAVE && st != St.SHORE && st != St.GRIND) {
                     privHit = false; releaseKeys(mc); startLeave(mc); return;
                 }
                 if (healing && st == St.SEARCH) st = St.HEAL;
-                boolean free = !healing && (st == St.SEARCH || st == St.GO || st == St.SPAWNER);
+                boolean free = !healing && !grindMode && (st == St.SEARCH || st == St.GO || st == St.SPAWNER);
                 if (free) {
                     if (swimTicks > 100 || (mc.player.isTouchingWater() && mc.player.getAir() < 150)) {
-                        baritone(mc, "#stop");
-                        releaseKeys(mc);
+                        baritone(mc, "#stop"); releaseKeys(mc);
                         st = St.SHORE; shoreTo = null; timeout = 0;
                         say(mc, "в воде, плыву к берегу");
                         return;
                     }
                     if (playerNear(mc)) {
                         log("игрок рядом, ухожу на /home 1");
-                        baritone(mc, "#stop");
-                        releaseKeys(mc);
+                        baritone(mc, "#stop"); releaseKeys(mc);
                         st = St.ESC; escStep = 0; escRepeat = false;
                         return;
                     }
                     if (mc.player.getHungerManager().getFoodLevel() < 20 && tick - lastEat > 100) {
-                        baritone(mc, "#stop");
-                        releaseKeys(mc);
+                        baritone(mc, "#stop"); releaseKeys(mc);
                         st = St.EAT; eatStep = 0;
                         return;
+                    }
+                    if (tick >= hideCool && !mc.player.isTouchingWater() && hostileNear(mc, 8)) {
+                        baritone(mc, "#stop"); releaseKeys(mc);
+                        st = St.HIDE; hStep = 0; timeout = 0; sealPos = null;
+                        hideStart = mc.player.getBlockPos();
+                        say(mc, "мобы рядом, прячусь");
+                        return;
+                    }
+                    if (mainPick >= 0 && tick >= spareFail) {
+                        if (!spareMode) {
+                            ItemStack mp = mc.player.getInventory().getStack(mainPick);
+                            if (mp.isIn(ItemTags.PICKAXES) && mp.isDamageable() && dur(mp) < PICK_LOW) {
+                                int sp = findSpare(mc);
+                                if (sp >= 0) {
+                                    spareSlot = sp; spareBack = false; spStep = 0;
+                                    baritone(mc, "#stop"); releaseKeys(mc);
+                                    st = St.SPARE;
+                                    return;
+                                }
+                            }
+                        } else {
+                            ItemStack op = mc.player.getOffHandStack();
+                            if (!op.isIn(ItemTags.PICKAXES) || dur(op) >= PICK_OK) {
+                                spareBack = true; spStep = 0;
+                                baritone(mc, "#stop"); releaseKeys(mc);
+                                st = St.SPARE;
+                                return;
+                            }
+                        }
                     }
                 }
             }
 
             switch (st) {
                 case SEARCH -> {
+                    if (grindMode) { st = St.GRIND; gStep = 0; gTries = 0; return; }
                     tEnt = null; tPos = null; spawnerPos = null;
-                    Vec3d me = pos(mc);
-                    double best = Double.MAX_VALUE;
-                    BlockPos foundSp = null;
-                    for (Entity e : mc.world.getEntities()) {
-                        if (!(e instanceof ChestMinecartEntity) || visEnts.contains(e.getUuid())) continue;
-                        if (isBanned("e" + e.getUuid()) || inZone(e.getBlockPos())) continue;
-                        double d = e.squaredDistanceTo(me);
-                        if (d < best) { best = d; tEnt = e; }
-                    }
-                    if (tEnt != null) foundSp = findSpawner(mc, tEnt.getBlockPos(), 8);
-                    BlockPos pp = mc.player.getBlockPos();
-                    for (BlockPos q : BlockPos.iterateOutwards(pp, 40, 20, 40)) {
-                        if (!mc.world.getBlockState(q).isOf(Blocks.CHEST)) continue;
-                        if (visBlocks.contains(q) || noSpawner.contains(q)) continue;
-                        if (isBanned("b" + q.asLong()) || inZone(q)) continue;
-                        BlockPos sp = findSpawner(mc, q, 5);
-                        if (sp == null) { noSpawner.add(q.toImmutable()); continue; }
-                        double d = Vec3d.ofCenter(q).squaredDistanceTo(me);
-                        if (d < best) { best = d; tEnt = null; tPos = q.toImmutable(); foundSp = sp; }
-                        break;
-                    }
-                    if (tEnt == null && tPos == null) {
-                        if (!exploring) {
-                            baritone(mc, "#explore");
-                            exploring = true; expPos = me; expTick = tick;
-                        } else if (tick - expTick > 100) {
-                            if (me.distanceTo(expPos) < 3.0) baritone(mc, "#explore");
-                            expPos = me; expTick = tick;
-                        }
-                        wait = 30;
-                        return;
-                    }
-                    exploring = false;
-                    if (tEnt != null) tPos = tEnt.getBlockPos();
-                    spawnerPos = foundSp;
+                    scan(mc);
+                    if (tgts.isEmpty()) { explore(mc); wait = 30; return; }
+                    Tgt t = tgts.get(0);
+                    tEnt = t.ent(); tPos = t.pos(); spawnerPos = t.sp();
+                    exploreTo = null;
                     if (waterAbove(mc, tPos)) {
                         banTarget(1000000);
                         say(mc, "цель под водой, пропускаю: " + tPos.toShortString());
@@ -917,8 +1200,8 @@ public class KeyFinder implements ClientModInitializer {
                         goTo(mc);
                         st = St.GO; stuckAt = tick; stuckPos = pos(mc); lastPos = stuckPos; lastProgress = tick;
                     }
-                                      }
-                                    case OPEN -> {
+                }
+                case OPEN -> {
                     if (mc.currentScreen instanceof GenericContainerScreen) {
                         st = St.LOOT; lootGuard = 0; lootTook = false; greenUntil = tick + 80;
                         return;
@@ -929,8 +1212,8 @@ public class KeyFinder implements ClientModInitializer {
                 case LOOT -> {
                     if (mc.currentScreen instanceof GenericContainerScreen scr) lootStep(mc, scr);
                     else { markVisited(mc); afterTarget(mc); }
-                }
-                case EC -> {
+            }
+                                    case EC -> {
                     if (ecStep == 0) { cmd(mc, "ec"); ecStep = 1; timeout = 0; wait = 15; return; }
                     timeout++;
                     if (mc.currentScreen instanceof GenericContainerScreen scr) {
@@ -978,30 +1261,34 @@ public class KeyFinder implements ClientModInitializer {
                     timeout++;
                     Vec3d eye = mc.player.getEyePos();
                     double dist = closest(new Box(spawnerPos), eye).distanceTo(eye);
+                    int ds = digSlot();
                     if (dist <= 2.2) {
-                        if (spPhase == 0) { // подошли вплотную: берём другой слот
+                        if (spPhase == 0) { // вплотную: берём другой слот
                             baritone(mc, "#stop");
                             spPrev = mc.player.getInventory().getSelectedSlot();
-                            int other = ((mainPick >= 0 ? mainPick : spPrev) + 1) % 9;
-                            mc.player.getInventory().setSelectedSlot(other);
+                            mc.player.getInventory().setSelectedSlot(((ds >= 0 ? ds : spPrev) + 1) % 9);
                             spPhase = 1; wait = 8;
                         } else if (spPhase == 1) { // возвращаем кирку
-                            mc.player.getInventory().setSelectedSlot(mainPick >= 0 ? mainPick : spPrev);
+                            mc.player.getInventory().setSelectedSlot(ds >= 0 ? ds : spPrev);
                             spPhase = 2; wait = 6;
-                        } else { // копаем: держим левую кнопку
-                            lookAt(mc, Vec3d.ofCenter(spawnerPos));
-                            mc.options.attackKey.setPressed(true);
+                        } else { // копаем
+                            Vec3d sc = Vec3d.ofCenter(spawnerPos);
+                            lookAt(mc, sc);
+                            if (mc.currentScreen == null) {
+                                mc.options.attackKey.setPressed(true);
+                            } else { // открыто меню: ломаем напрямую
+                                mc.options.attackKey.setPressed(false);
+                                Direction face = Direction.getFacing(eye.x - sc.x, eye.y - sc.y, eye.z - sc.z);
+                                mc.interactionManager.updateBlockBreakingProgress(spawnerPos, face);
+                                mc.player.swingHand(Hand.MAIN_HAND);
+                            }
                             spBroke = true;
                         }
                     } else {
                         mc.options.attackKey.setPressed(false);
                         spPhase = 0;
                         if (!spPathed || tick % 100 == 0) {
-                            BlockPos n = spawnerPos.up();
-                            for (Direction d : Direction.Type.HORIZONTAL) {
-                                BlockPos q = spawnerPos.offset(d);
-                                if (mc.world.getBlockState(q).isAir() && mc.world.getBlockState(q.up()).isAir()) { n = q; break; }
-                            }
+                            BlockPos n = near(mc, spawnerPos, false);
                             baritone(mc, "#goto " + n.getX() + " " + n.getY() + " " + n.getZ());
                             spPathed = true;
                         }
@@ -1038,7 +1325,7 @@ public class KeyFinder implements ClientModInitializer {
                             if (isFood(mc.player.getOffHandStack())) eatStep = 3;
                             else if (++eatTries > 3) {
                                 if (eatPrev >= 0) mc.player.getInventory().setSelectedSlot(eatPrev);
-                                lastEat = tick; exploring = false; st = St.SEARCH; wait = 5;
+                                lastEat = tick; exploreTo = null; st = St.SEARCH; wait = 5;
                             } else wait = 5;
                         }
                         case 3 -> {
@@ -1057,9 +1344,9 @@ public class KeyFinder implements ClientModInitializer {
                         case 5 -> {
                             if (eatPrev >= 0) mc.player.getInventory().setSelectedSlot(eatPrev);
                             mc.player.setPitch(eatPitch);
-                            lastEat = tick; exploring = false; st = St.SEARCH; wait = 5;
+                            lastEat = tick; exploreTo = null; st = St.SEARCH; wait = 5;
                         }
-                        default -> { exploring = false; st = St.SEARCH; }
+                        default -> { exploreTo = null; st = St.SEARCH; }
                     }
                 }
                 case ESC -> {
@@ -1074,13 +1361,13 @@ public class KeyFinder implements ClientModInitializer {
                         escStep = 3; wait = 120;
                     } else {
                         if (playerNear(mc)) { escRepeat = true; escStep = 1; wait = 20; }
-                        else { escRepeat = false; exploring = false; st = St.SEARCH; wait = 20; }
+                        else { escRepeat = false; exploreTo = null; st = St.SEARCH; wait = 20; }
                     }
                 }
                 case LEAVE -> {
                     timeout++;
                     if (Math.hypot(mc.player.getX() - leaveTo.getX(), mc.player.getZ() - leaveTo.getZ()) < 4 || timeout > 900) {
-                        baritone(mc, "#stop"); exploring = false; st = St.SEARCH; wait = 10;
+                        baritone(mc, "#stop"); exploreTo = null; st = St.SEARCH; wait = 10;
                     }
                 }
                 case HEAL -> {
@@ -1098,7 +1385,7 @@ public class KeyFinder implements ClientModInitializer {
                                 stopAll(mc, "здоровье не восстанавливается, выключаюсь");
                             } else wait = 20;
                         }
-                        default -> { healing = false; exploring = false; st = St.SEARCH; wait = 20; }
+                        default -> { healing = false; exploreTo = null; st = St.SEARCH; wait = 20; }
                     }
                 }
                 case SHORE -> {
@@ -1108,7 +1395,7 @@ public class KeyFinder implements ClientModInitializer {
                     if (!wet && mc.player.isOnGround()) {
                         mc.options.jumpKey.setPressed(false);
                         baritone(mc, "#stop");
-                        exploring = false; swimTicks = 0;
+                        exploreTo = null; swimTicks = 0;
                         st = St.SEARCH; wait = 10;
                         return;
                     }
@@ -1123,8 +1410,175 @@ public class KeyFinder implements ClientModInitializer {
                         cmd(mc, "home 1");
                         stopAll(mc, "тону, телепорт на /home 1, выключаюсь");
                     }
+            }
+                                        case HIDE -> {
+                    timeout++;
+                    BlockPos feet = mc.player.getBlockPos();
+                    switch (hStep) {
+                        case 0 -> { // проверяем, что копать безопасно
+                            for (int dy = 1; dy <= 4; dy++)
+                                if (!mc.world.getFluidState(hideStart.down(dy)).isEmpty()) {
+                                    hideCool = tick + 600; st = St.SEARCH; wait = 10;
+                                    say(mc, "под ногами жидкость, не прячусь");
+                                    return;
+                                }
+                            if (digSlot() >= 0) mc.player.getInventory().setSelectedSlot(digSlot());
+                            hStep = 1; wait = 2;
+                        }
+                        case 1 -> { // копаем вниз на 3 блока
+                            if (feet.getY() <= hideStart.getY() - 3 && mc.player.isOnGround()) {
+                                hStep = 2; sealTries = 0; wait = 4;
+                                return;
+                            }
+                            if (timeout > 300) { hideCool = tick + 600; st = St.SEARCH; wait = 10; return; }
+                            BlockPos below = feet.down();
+                            if (air(mc, below)) return; // падаем
+                            lookAt(mc, Vec3d.ofCenter(below));
+                            mc.interactionManager.updateBlockBreakingProgress(below, Direction.UP);
+                            mc.player.swingHand(Hand.MAIN_HAND);
+                        }
+                        case 2 -> { // закрываем яму булыжником сверху
+                            int slot = trashHotbar(mc);
+                            if (slot == -1 || sealTries++ > 8) { hStep = 3; hideQuiet = 0; return; }
+                            mc.player.getInventory().setSelectedSlot(slot);
+                            BlockPos place = feet.up(2);
+                            if (!air(mc, place)) { sealPos = place.toImmutable(); hStep = 3; hideQuiet = 0; return; }
+                            for (Direction d : Direction.Type.HORIZONTAL) {
+                                BlockPos wall = place.offset(d);
+                                if (!mc.world.getBlockState(wall).isSolidBlock(mc.world, wall)) continue;
+                                Direction face = d.getOpposite();
+                                Vec3d hp = Vec3d.ofCenter(wall).offset(face, 0.5);
+                                lookAt(mc, hp);
+                                mc.interactionManager.interactBlock(mc.player, Hand.MAIN_HAND, new BlockHitResult(hp, face, wall, false));
+                                break;
+                            }
+                            wait = 5;
+                        }
+                        case 3 -> { // ждём, пока мобы уйдут
+                            if (hostileNear(mc, 12)) hideQuiet = 0; else hideQuiet++;
+                            if (hideQuiet > 100 || timeout > 1200) hStep = 4;
+                        }
+                        case 4 -> { // ломаем крышку и выходим
+                            if (sealPos != null && !air(mc, sealPos)) {
+                                if (digSlot() >= 0) mc.player.getInventory().setSelectedSlot(digSlot());
+                                lookAt(mc, Vec3d.ofCenter(sealPos));
+                                mc.interactionManager.updateBlockBreakingProgress(sealPos, Direction.DOWN);
+                                mc.player.swingHand(Hand.MAIN_HAND);
+                                if (timeout > 1600) { hStep = 5; timeout = 0; baritone(mc, "#goto " + hideStart.getX() + " " + hideStart.getY() + " " + hideStart.getZ()); }
+                                return;
+                            }
+                            baritone(mc, "#goto " + hideStart.getX() + " " + hideStart.getY() + " " + hideStart.getZ());
+                            hStep = 5; timeout = 0;
+                        }
+                        default -> {
+                            if (feet.getY() >= hideStart.getY() - 1 || timeout > 400) {
+                                baritone(mc, "#stop");
+                                hideCool = tick + 400; exploreTo = null;
+                                st = St.SEARCH; wait = 10;
+                            }
+                        }
+                    }
+                }
+                case SPARE -> {
+                    switch (spStep) {
+                        case 0 -> { mc.player.getInventory().setSelectedSlot(mainPick); spStep = 1; wait = 5; }
+                        case 1 -> { swapHands(mc); spStep = 2; wait = 10; }
+                        default -> {
+                            boolean has = mc.player.getOffHandStack().isIn(ItemTags.PICKAXES);
+                            if (spareBack) {
+                                spareMode = false;
+                                mc.player.getInventory().setSelectedSlot(mainPick);
+                                say(mc, "основная кирка снова в руке");
+                            } else if (has) {
+                                spareMode = true;
+                                mc.player.getInventory().setSelectedSlot(spareSlot);
+                                say(mc, "копаю запасной, основная чинится в левой руке");
+                            } else {
+                                spareFail = tick + 6000;
+                                say(mc, "не получилось поменять кирку");
+                            }
+                            st = St.SEARCH; wait = 10;
+                        }
+                    }
+                }
+                case GRIND -> {
+                    switch (gStep) {
+                        case 0 -> { // найти точило и подойти
+                            if (gPos == null || !mc.world.getBlockState(gPos).isOf(Blocks.GRINDSTONE)) {
+                                gPos = null;
+                                for (BlockPos q : BlockPos.iterateOutwards(mc.player.getBlockPos(), 24, 8, 24))
+                                    if (mc.world.getBlockState(q).isOf(Blocks.GRINDSTONE)) { gPos = q.toImmutable(); break; }
+                                if (gPos == null) { stopAll(mc, "рядом нет точильного камня (24 блока)"); return; }
+                            }
+                            if (reach(mc, gPos)) { baritone(mc, "#stop"); gStep = 1; gTries = 0; wait = 3; }
+                            else {
+                                if (gTries++ % 100 == 0) {
+                                    BlockPos n = near(mc, gPos, false);
+                                    baritone(mc, "#goto " + n.getX() + " " + n.getY() + " " + n.getZ());
+                                }
+                                if (gTries > 900) { stopAll(mc, "не дошёл до точила"); return; }
+                                wait = 5;
+                            }
+                        }
+                        case 1 -> { // открыть точило
+                            if (mc.currentScreen instanceof GrindstoneScreen) {
+                                gStep = 2; gSub = 0; gGuard = 0; gEmpty = 0; wait = 3;
+                                return;
+                            }
+                            if (gTries++ > 8) { stopAll(mc, "точило не открывается"); return; }
+                            useBlock(mc, gPos);
+                            wait = 12;
+                        }
+                        case 2 -> { // по одному в точило и обратно
+                            if (!(mc.currentScreen instanceof GrindstoneScreen scr)) { gStep = 1; gTries = 0; return; }
+                            var h = scr.getScreenHandler();
+                            int total = h.slots.size();
+                            if (++gGuard > 600) { mc.player.closeHandledScreen(); gStep = 3; return; }
+                            if (gSub == 0) {
+                                int pick = -1;
+                                for (int i = 3; i < total; i++)
+                                    if (grindable(h.getSlot(i).getStack())) { pick = i; break; }
+                                if (pick == -1) { mc.player.closeHandledScreen(); gStep = 3; wait = 5; return; }
+                                gCur = h.getSlot(pick).getStack().getItem();
+                                gTypes.add(gCur);
+                                mc.interactionManager.clickSlot(h.syncId, pick, 0, SlotActionType.QUICK_MOVE, mc.player);
+                                gSub = 1; gEmpty = 0; wait = 3;
+                            } else {
+                                ItemStack out = h.getSlot(2).getStack();
+                                if (!out.isEmpty()) {
+                                    gCount += out.getCount();
+                                    mc.interactionManager.clickSlot(h.syncId, 2, 0, SlotActionType.QUICK_MOVE, mc.player);
+                                    gSub = 0; wait = 3;
+                                } else if (++gEmpty > 4) { // не принялось: возвращаем и больше не трогаем этот вид
+                                    mc.interactionManager.clickSlot(h.syncId, 0, 0, SlotActionType.QUICK_MOVE, mc.player);
+                                    mc.interactionManager.clickSlot(h.syncId, 1, 0, SlotActionType.QUICK_MOVE, mc.player);
+                                    gBad.add(gCur);
+                                    gSub = 0; wait = 3;
+                                } else wait = 3;
+                            }
+                        }
+                        case 3 -> { // смотрим вниз и выкидываем незачарованные
+                            mc.player.setPitch(90.0f);
+                            var ph = mc.player.playerScreenHandler;
+                            int slot = -1;
+                            for (int i = 9; i <= 44; i++)
+                                if (droppable(ph.getSlot(i).getStack())) { slot = i; break; }
+                            if (slot == -1) { gStep = 4; wait = 70; return; }
+                            mc.interactionManager.clickSlot(0, slot, 1, SlotActionType.THROW, mc.player);
+                            wait = 2;
+                        }
+                        default -> { // подобрали обратно: если опять зачарованные, точим снова
+                            var ph = mc.player.playerScreenHandler;
+                            boolean any = false;
+                            for (int i = 9; i <= 44; i++)
+                                if (grindable(ph.getSlot(i).getStack())) { any = true; break; }
+                            if (any) { gNone = 0; gStep = 1; gTries = 0; }
+                            else if (++gNone > 2) stopAll(mc, "печки не зачаровываются обратно, стоп");
+                            else wait = 40;
+                        }
+                    }
                 }
             }
         });
     }
-                                    }
+                    }
