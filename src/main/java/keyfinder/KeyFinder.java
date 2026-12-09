@@ -46,6 +46,7 @@ import org.lwjgl.glfw.GLFW;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -63,6 +64,8 @@ public class KeyFinder implements ClientModInitializer {
     static final int FULLBRIGHT_KEY = GLFW.GLFW_KEY_L;
     static final int PLAYER_RADIUS = 65;
     static final int STUCK_TICKS = 300; // 15 сек
+    static final float MIN_HP = 6.0f;   // 3 сердца: идём лечиться
+    static final float OK_HP = 18.0f;   // 9 сердец: возвращаемся
     static final int TW = 124, TH = 18; // панель таймера
     static final int IW = 104, IH = 16; // индикатор ВКЛ/ВЫКЛ
     static final String HOME_NAME = "kordi";
@@ -77,7 +80,7 @@ public class KeyFinder implements ClientModInitializer {
     static final int RED = 0xFFFF5555, YELLOW = 0xFFFFFF55, GREEN = 0xFF55FF55, GOLD = 0xFFFFAA00,
         AQUA = 0xFF55FFFF, WHITE = 0xFFFFFFFF, PURPLE = 0xFFFF55FF, BLUE = 0xFF5599FF;
 
-    enum St { SEARCH, GO, OPEN, LOOT, EC, SPAWNER, EAT, ESC, LEAVE, SWAP }
+    enum St { SEARCH, GO, OPEN, LOOT, EC, SPAWNER, EAT, ESC, LEAVE, SWAP, SHORE, HEAL }
 
     record Notice(String text, int color, long until) {}
 
@@ -92,7 +95,7 @@ public class KeyFinder implements ClientModInitializer {
     static long tick;
     static int wait, timeout, attempts;
     static Entity tEnt;
-    static BlockPos tPos, spawnerPos, leaveTo;
+    static BlockPos tPos, spawnerPos, leaveTo, shoreTo;
     static final Set<BlockPos> visBlocks = new HashSet<>();
     static final Set<BlockPos> noSpawner = new HashSet<>();
     static final Set<UUID> visEnts = new HashSet<>();
@@ -106,10 +109,10 @@ public class KeyFinder implements ClientModInitializer {
     static String status = "";
     static int statusColor = WHITE;
     static long greenUntil, lastEat, lastPrivTick, stuckAt, lastProgress, expTick, returnAt;
-    static boolean privHit, lootTook, escRepeat, spPathed, spBroke, exploring, breakSeen;
-    static boolean eatSwapped, toggleDown, resetDown, fullbright, fbDown;
-    static int lootGuard, ecStep, ecGuard, escStep, eatStep, eatTicks, eatPrev = -1, mainPick = -1, eatTries;
-    static int glitch, swapStep, swapPrev, brkTicks, waterTicks, regoto, spPhase, spPrev;
+    static boolean privHit, lootTook, pendingLoot, escRepeat, spPathed, spBroke, exploring, breakSeen;
+    static boolean eatSwapped, toggleDown, resetDown, fullbright, fbDown, healing;
+    static int lootGuard, ecStep, ecGuard, escStep, eatStep, eatTicks, eatPrev = -1, mainPick = -1, eatTries, healStep;
+    static int glitch, swapStep, swapPrev, brkTicks, waterTicks, regoto, spPhase, spPrev, swimTicks, nullTicks;
     static float eatPitch;
     static BlockPos brkPos;
     static Vec3d stuckPos = Vec3d.ZERO, lastPos = Vec3d.ZERO, expPos = Vec3d.ZERO;
@@ -168,6 +171,14 @@ public class KeyFinder implements ClientModInitializer {
         if (mc.player != null) mc.player.sendMessage(Text.literal("[KeyFinder] " + m), false);
     }
 
+    static void log(String s) {
+        try {
+            Files.writeString(FabricLoader.getInstance().getConfigDir().resolve("keyfinder_log.txt"),
+                java.time.LocalDateTime.now().withNano(0) + " " + s + System.lineSeparator(),
+                StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+        } catch (Exception ignored) {}
+    }
+
     static void baritone(MinecraftClient mc, String cmd) { mc.player.networkHandler.sendChatMessage(cmd); }
 
     static void cmd(MinecraftClient mc, String c) { mc.player.networkHandler.sendChatCommand(c); }
@@ -176,6 +187,7 @@ public class KeyFinder implements ClientModInitializer {
         mc.options.useKey.setPressed(false);
         mc.options.sneakKey.setPressed(false);
         mc.options.attackKey.setPressed(false);
+        mc.options.jumpKey.setPressed(false);
     }
 
     // клавиша F: обмен рук
@@ -323,24 +335,65 @@ public class KeyFinder implements ClientModInitializer {
         }
         return false;
     }
-        // ===== СТАТИСТИКА / УВЕДОМЛЕНИЯ =====
+        // ближайший берег (твёрдый блок с воздухом над ним)
+    static BlockPos findShore(MinecraftClient mc) {
+        BlockPos me = mc.player.getBlockPos();
+        BlockPos best = null;
+        double bd = Double.MAX_VALUE;
+        for (int dx = -40; dx <= 40; dx += 2)
+            for (int dz = -40; dz <= 40; dz += 2)
+                for (int y = me.getY() + 8; y >= me.getY() - 10; y--) {
+                    BlockPos p = new BlockPos(me.getX() + dx, y, me.getZ() + dz);
+                    if (mc.world.getBlockState(p).getCollisionShape(mc.world, p).isEmpty()) continue;
+                    if (!mc.world.getBlockState(p.up()).isAir() || !mc.world.getBlockState(p.up(2)).isAir()) continue;
+                    double d = dx * dx + dz * dz + (y - me.getY()) * (y - me.getY());
+                    if (d < bd) { bd = d; best = p; }
+                    break;
+                }
+        return best;
+    }
+
+    // ещё один непосещённый сундук или вагонетка рядом со спавнером
+    static boolean nextNear(MinecraftClient mc) {
+        if (spawnerPos == null) return false;
+        Vec3d sc = Vec3d.ofCenter(spawnerPos);
+        Entity be = null;
+        BlockPos bp = null;
+        double bd = Double.MAX_VALUE;
+        for (Entity e : mc.world.getEntities()) {
+            if (!(e instanceof ChestMinecartEntity) || visEnts.contains(e.getUuid())) continue;
+            double d = e.squaredDistanceTo(sc);
+            if (d <= 100 && d < bd) { bd = d; be = e; }
+        }
+        for (BlockPos q : BlockPos.iterate(spawnerPos.add(-8, -8, -8), spawnerPos.add(8, 8, 8))) {
+            if (!mc.world.getBlockState(q).isOf(Blocks.CHEST) || visBlocks.contains(q)) continue;
+            double d = Vec3d.ofCenter(q).squaredDistanceTo(sc);
+            if (d < bd) { bd = d; be = null; bp = q.toImmutable(); }
+        }
+        if (be == null && bp == null) return false;
+        tEnt = be;
+        tPos = be != null ? be.getBlockPos() : bp;
+        return true;
+    }
+
+    // ===== СТАТИСТИКА / УВЕДОМЛЕНИЯ =====
     static void resetStats() {
         cBlue = cGreen = cRed = cOther = cGapple = cChapple = 0;
         notices.clear();
     }
 
-    static void notice(String t, int c) { notices.add(new Notice(t, c, System.currentTimeMillis() + 10000)); }
+    static void notice(String t, int c, long ms) { notices.add(new Notice(t, c, System.currentTimeMillis() + ms)); }
 
     static void recordLoot(MinecraftClient mc, ItemStack s, int n) {
-        if (isChapple(s)) { cChapple += n; notice("Нашёл ЧАРКУ x" + n, PURPLE); }
-        else if (isGapple(s)) { cGapple += n; notice("Нашёл ГЕПЛ x" + n, GOLD); }
-        else {
-            int t = cardType(s);
-            if (t == 1) { cBlue += n; notice("Нашёл СИНЮЮ ключ-карту x" + n, BLUE); }
-            else if (t == 2) { cGreen += n; notice("Нашёл ЗЕЛЁНУЮ ключ-карту x" + n, GREEN); }
-            else if (t == 3) { cRed += n; notice("Нашёл КРАСНУЮ ключ-карту x" + n, RED); }
-            else { cOther += n; notice("Нашёл: " + s.getName().getString() + " x" + n, AQUA); }
-        }
+        String name = s.getName().getString();
+        int t = cardType(s);
+        if (isChapple(s)) { cChapple += n; notice("Нашёл ЧАРКУ x" + n, PURPLE, 10000); }
+        else if (isGapple(s)) { cGapple += n; notice("Нашёл ГЕПЛ x" + n, GOLD, 10000); }
+        else if (t == 1) { cBlue += n; notice("Нашёл СИНЮЮ ключ-карту x" + n, BLUE, 10000); }
+        else if (t == 2) { cGreen += n; notice("Нашёл ЗЕЛЁНУЮ ключ-карту x" + n, GREEN, 10000); }
+        else if (t == 3) { cRed += n; notice("Нашёл КРАСНУЮ ключ-карту x" + n, RED, 10000); }
+        else { cOther += n; notice("Нашёл: " + name + " x" + n, AQUA, 10000); }
+        log(name + " x" + n + (tPos != null ? " @ " + tPos.toShortString() : ""));
         mc.getSoundManager().play(PositionedSoundInstance.master(SoundEvents.ENTITY_PLAYER_LEVELUP, 1.0F, 1.0F));
     }
 
@@ -355,14 +408,18 @@ public class KeyFinder implements ClientModInitializer {
             case EAT -> { status = "Ем"; statusColor = WHITE; }
             case ESC -> { status = "Игрок рядом, прячусь на /home"; statusColor = RED; }
             case LEAVE -> { status = "Приват, ухожу"; statusColor = RED; }
+            case SHORE -> { status = "Тону, плыву к берегу"; statusColor = RED; }
+            case HEAL -> { status = "Лечусь на спавне"; statusColor = AQUA; }
         }
     }
 
     // ===== КОМАНДЫ =====
     static void stopAll(MinecraftClient mc, String msg) {
         enabled = false;
+        healing = false;
         if (mc.player != null) { baritone(mc, "#stop"); say(mc, msg); }
         releaseKeys(mc);
+        log("СТОП: " + msg);
         resetStats();
     }
 
@@ -393,7 +450,9 @@ public class KeyFinder implements ClientModInitializer {
             case "start" -> {
                 resetStats();
                 enabled = true; st = St.SEARCH; wait = 0; privHit = false; escRepeat = false;
-                exploring = false; trail.clear();
+                exploring = false; pendingLoot = false; lootTook = false; swimTicks = 0; shoreTo = null;
+                healing = false;
+                trail.clear();
                 int sel = mc.player.getInventory().getSelectedSlot();
                 mainPick = -1;
                 if (mc.player.getInventory().getStack(sel).isIn(ItemTags.PICKAXES)) mainPick = sel;
@@ -402,6 +461,7 @@ public class KeyFinder implements ClientModInitializer {
                 baritone(mc, "#set allowBreak true");
                 baritone(mc, "#set allowPlace true");
                 baritone(mc, "#set assumeWalkOnWater false");
+                log("СТАРТ");
                 say(mc, "ВКЛ");
             }
             case "stop" -> stopAll(mc, "ВЫКЛ");
@@ -415,16 +475,29 @@ public class KeyFinder implements ClientModInitializer {
     }
 
     // ===== ЛУТ =====
+    // после сундука: ещё сундук рядом -> /ec (если был лут) -> спавнер
+    static void afterTarget(MinecraftClient mc) {
+        if (lootTook) { pendingLoot = true; lootTook = false; }
+        wait = 10;
+        if (nextNear(mc)) {
+            say(mc, "рядом ещё один, иду к нему");
+            goTo(mc);
+            beginGo(mc);
+            return;
+        }
+        if (pendingLoot) { st = St.EC; ecStep = 0; ecGuard = 0; }
+        else toSpawnerOrSearch();
+    }
+
     static void finishLoot(MinecraftClient mc) {
         mc.player.closeHandledScreen();
         markVisited(mc);
         greenUntil = tick + 80;
-        wait = 10;
-        if (lootTook) { st = St.EC; ecStep = 0; ecGuard = 0; }
-        else toSpawnerOrSearch();
+        afterTarget(mc);
     }
 
     static void toSpawnerOrSearch() {
+        pendingLoot = false;
         if (spawnerPos != null) { st = St.SPAWNER; spPathed = false; spBroke = false; spPhase = 0; timeout = 0; }
         else st = St.SEARCH;
     }
@@ -500,7 +573,7 @@ public class KeyFinder implements ClientModInitializer {
             }
         } else { brkTicks = 0; brkPos = null; }
         return false;
-                }
+    }
         // ===== HUD =====
     static boolean inBox(double mx, double my, int x, int y, int w, int h) {
         return mx >= x && mx <= x + w && my >= y && my <= y + h;
@@ -611,7 +684,7 @@ public class KeyFinder implements ClientModInitializer {
             for (String l : Files.readAllLines(friendsPath()))
                 if (!l.isBlank()) friends.add(l.trim().toLowerCase());
         } catch (Exception ignored) {}
-                              }
+            }
         // ===== ИНИЦИАЛИЗАЦИЯ =====
     public void onInitializeClient() {
         loadHud();
@@ -671,6 +744,11 @@ public class KeyFinder implements ClientModInitializer {
             tick++;
             if (tick % 6000 == 0) noSpawner.clear();
 
+            // вылетели с сервера больше чем на 5 секунд: выключаемся
+            if (mc.player == null || mc.world == null) {
+                if (enabled && ++nullTicks > 100) { enabled = false; healing = false; }
+            } else nullTicks = 0;
+
             // бинды: K вкл/выкл, J стереть память, L фулбрайт
             if (mc.player != null && mc.currentScreen == null) {
                 long wh = mc.getWindow().getHandle();
@@ -696,6 +774,28 @@ public class KeyFinder implements ClientModInitializer {
             if (!enabled || mc.player == null || mc.world == null || mc.interactionManager == null) return;
             if (!mc.player.isAlive()) { stopAll(mc, "умер, выключаюсь"); return; }
             updateStatus();
+            if (mc.player.isTouchingWater()) swimTicks++; else swimTicks = 0;
+
+            // защита: мало здоровья -> /sethome kordi, /spawn, ждём, /home kordi
+            if (!healing && st != St.ESC && st != St.SHORE && mc.player.getHealth() <= MIN_HP) {
+                baritone(mc, "#stop");
+                releaseKeys(mc);
+                if (mc.currentScreen != null) mc.player.closeHandledScreen();
+                healing = true; healStep = 0; timeout = 0; wait = 0; privHit = false;
+                st = St.HEAL;
+                say(mc, "мало HP, иду лечиться на /spawn");
+                return;
+            }
+            // защита: кирка почти сломана
+            if (tick % 20 == 0 && mainPick >= 0) {
+                ItemStack pk = mc.player.getInventory().getStack(mainPick);
+                if (pk.isIn(ItemTags.PICKAXES) && pk.isDamageable() && pk.getMaxDamage() - pk.getDamage() <= 20) {
+                    cmd(mc, "home 1");
+                    stopAll(mc, "кирка почти сломана, /home 1, выключаюсь");
+                    return;
+                }
+            }
+
             if (tick % 40 == 0) {
                 trail.addLast(mc.player.getBlockPos());
                 if (trail.size() > 25) trail.removeFirst();
@@ -704,12 +804,21 @@ public class KeyFinder implements ClientModInitializer {
             if (wait > 0) { wait--; return; }
 
             if (mc.currentScreen == null) {
-                if (privHit && st != St.ESC && st != St.EAT && st != St.LEAVE) {
+                if (privHit && !healing && st != St.ESC && st != St.EAT && st != St.LEAVE && st != St.SHORE) {
                     privHit = false; releaseKeys(mc); startLeave(mc); return;
                 }
-                boolean free = st == St.SEARCH || st == St.GO || st == St.SPAWNER;
+                if (healing && st == St.SEARCH) st = St.HEAL;
+                boolean free = !healing && (st == St.SEARCH || st == St.GO || st == St.SPAWNER);
                 if (free) {
+                    if (swimTicks > 100 || (mc.player.isTouchingWater() && mc.player.getAir() < 150)) {
+                        baritone(mc, "#stop");
+                        releaseKeys(mc);
+                        st = St.SHORE; shoreTo = null; timeout = 0;
+                        say(mc, "в воде, плыву к берегу");
+                        return;
+                    }
                     if (playerNear(mc)) {
+                        log("игрок рядом, ухожу на /home 1");
                         baritone(mc, "#stop");
                         releaseKeys(mc);
                         st = St.ESC; escStep = 0; escRepeat = false;
@@ -808,18 +917,18 @@ public class KeyFinder implements ClientModInitializer {
                         goTo(mc);
                         st = St.GO; stuckAt = tick; stuckPos = pos(mc); lastPos = stuckPos; lastProgress = tick;
                     }
-                }
+                                      }
                                     case OPEN -> {
                     if (mc.currentScreen instanceof GenericContainerScreen) {
                         st = St.LOOT; lootGuard = 0; lootTook = false; greenUntil = tick + 80;
                         return;
                     }
                     if (attempts++ < 8) { interact(mc); wait = 8; }
-                    else { say(mc, "не открылось, пропускаю"); markVisited(mc); st = St.SEARCH; }
+                    else { say(mc, "не открылось, пропускаю"); markVisited(mc); afterTarget(mc); }
                 }
                 case LOOT -> {
                     if (mc.currentScreen instanceof GenericContainerScreen scr) lootStep(mc, scr);
-                    else { markVisited(mc); lootTook = false; st = St.SEARCH; }
+                    else { markVisited(mc); afterTarget(mc); }
                 }
                 case EC -> {
                     if (ecStep == 0) { cmd(mc, "ec"); ecStep = 1; timeout = 0; wait = 15; return; }
@@ -841,7 +950,7 @@ public class KeyFinder implements ClientModInitializer {
                             } else if (timeout > 80) {
                                 say(mc, "не нашёл кнопку эндер-сундука");
                                 mc.player.closeHandledScreen();
-                                st = St.SEARCH; toSpawnerOrSearch(); wait = 10;
+                                toSpawnerOrSearch(); wait = 10;
                             }
                         } else {
                             int l = -1;
@@ -972,6 +1081,47 @@ public class KeyFinder implements ClientModInitializer {
                     timeout++;
                     if (Math.hypot(mc.player.getX() - leaveTo.getX(), mc.player.getZ() - leaveTo.getZ()) < 4 || timeout > 900) {
                         baritone(mc, "#stop"); exploring = false; st = St.SEARCH; wait = 10;
+                    }
+                }
+                case HEAL -> {
+                    switch (healStep) {
+                        case 0 -> { cmd(mc, "sethome " + HOME_NAME); healStep = 1; wait = 40; }
+                        case 1 -> { cmd(mc, "spawn"); healStep = 2; timeout = 0; wait = 100; }
+                        case 2 -> {
+                            if (mc.player.getHealth() >= OK_HP) {
+                                say(mc, "здоровье восстановилось, возвращаюсь");
+                                cmd(mc, "home " + HOME_NAME);
+                                healStep = 3; wait = 120;
+                            } else if (mc.player.getHungerManager().getFoodLevel() < 18 && tick - lastEat > 100) {
+                                st = St.EAT; eatStep = 0;
+                            } else if (++timeout > 300) {
+                                stopAll(mc, "здоровье не восстанавливается, выключаюсь");
+                            } else wait = 20;
+                        }
+                        default -> { healing = false; exploring = false; st = St.SEARCH; wait = 20; }
+                    }
+                }
+                case SHORE -> {
+                    timeout++;
+                    boolean wet = mc.player.isTouchingWater();
+                    mc.options.jumpKey.setPressed(wet); // всплываем
+                    if (!wet && mc.player.isOnGround()) {
+                        mc.options.jumpKey.setPressed(false);
+                        baritone(mc, "#stop");
+                        exploring = false; swimTicks = 0;
+                        st = St.SEARCH; wait = 10;
+                        return;
+                    }
+                    if (shoreTo == null || timeout % 100 == 0) {
+                        BlockPos s = findShore(mc);
+                        if (s != null && !s.equals(shoreTo)) {
+                            shoreTo = s;
+                            baritone(mc, "#goto " + s.getX() + " " + (s.getY() + 1) + " " + s.getZ());
+                        }
+                    }
+                    if (mc.player.getAir() < 40 || timeout > 1200 || (shoreTo == null && timeout > 200)) {
+                        cmd(mc, "home 1");
+                        stopAll(mc, "тону, телепорт на /home 1, выключаюсь");
                     }
                 }
             }
