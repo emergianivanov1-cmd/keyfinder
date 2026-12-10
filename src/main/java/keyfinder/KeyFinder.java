@@ -29,7 +29,6 @@ import net.minecraft.enchantment.Enchantments;
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.effect.StatusEffectInstance;
 import net.minecraft.entity.effect.StatusEffects;
-import net.minecraft.entity.mob.HostileEntity;
 import net.minecraft.entity.vehicle.ChestMinecartEntity;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
@@ -65,6 +64,7 @@ public class KeyFinder implements ClientModInitializer {
     static final int PLAYER_RADIUS = 65, STUCK_TICKS = 300, MIN_EFF = 1;
     static final float MIN_HP = 6.0f, OK_HP = 18.0f;      // 3 сердца: лечиться, 9 сердец: назад
     static final double PICK_LOW = 0.15, PICK_OK = 0.75;  // запасная кирка: уходим на 15%, возвращаем на 75%
+    static final double SWITCH_GAP = 6.0;                 // насколько ближе должна быть новая цель
     static final int TW = 124, TH = 18, IW = 104, IH = 16;
     static final String HOME_NAME = "kordi";
     static final String S_SEARCH = "Долбоёб, он ищет...";
@@ -80,32 +80,41 @@ public class KeyFinder implements ClientModInitializer {
     static final int RED = 0xFFFF5555, YELLOW = 0xFFFFFF55, GREEN = 0xFF55FF55, GOLD = 0xFFFFAA00,
         AQUA = 0xFF55FFFF, WHITE = 0xFFFFFFFF, PURPLE = 0xFFFF55FF, BLUE = 0xFF5599FF;
 
-    enum St { SEARCH, GO, OPEN, LOOT, EC, SPAWNER, EAT, ESC, LEAVE, SWAP, SHORE, HEAL, HIDE, SPARE, GRIND }
+    enum St { SEARCH, GO, OPEN, LOOT, EC, SPAWNER, EAT, ESC, LEAVE, SWAP, SHORE, HEAL, SPARE, GRIND }
 
     record Notice(String text, int color, long until) {}
-    record Tgt(BlockPos pos, Entity ent, BlockPos sp, double d) {}
+    record Tgt(BlockPos pos, Entity ent, BlockPos sp, double d, boolean cart, UUID uuid) {}
 
     static class Zone {
         BlockPos c; int r;
         Zone(BlockPos c, int r) { this.c = c; this.r = r; }
     }
 
+    // запомненная цель (сундук у спавнера или вагонетка)
+    static class Mem {
+        BlockPos pos, sp;
+        boolean cart;
+        UUID uuid;
+        int tries;
+    }
+
     // ===== СОСТОЯНИЕ =====
     static boolean enabled, privHit, lootTook, pendingLoot, escRepeat, spPathed, spBroke, breakSeen, eatSwapped;
-    static boolean fullbright, healing, grindMode, spareMode, spareBack, wasDown;
+    static boolean fullbright, healing, grindMode, spareMode, spareBack, wasDown, tCart;
     static St st = St.SEARCH;
-    static long tick, greenUntil, lastEat, lastPrivTick, stuckAt, lastProgress, returnAt, hideCool, spareFail,
-        exploreAt, workTicks, baseSecs;
+    static long tick, greenUntil, lastEat, lastPrivTick, stuckAt, lastProgress, returnAt, spareFail,
+        exploreAt, workTicks, baseSecs, switchCool;
     static int wait, timeout, attempts, lootGuard, ecStep, ecGuard, escStep, eatStep, eatTicks, eatTries, healStep;
     static int eatPrev = -1, mainPick = -1, spareSlot = -1;
     static int glitch, swapStep, swapPrev, brkTicks, waterTicks, regoto, spPhase, spPrev, swimTicks, nullTicks;
-    static int spStep, hStep, sealTries, hideQuiet, gStep, gTries, gGuard, gSub, gEmpty, gNone, gCount;
+    static int spStep, gStep, gTries, gGuard, gSub, gEmpty, gNone, gCount, goneTicks;
     static int statusColor = WHITE;
     static int hudX = 6, hudY = 40, timerX = 6, timerY = 150, indX = 6, indY = 6, dragDX, dragDY, dragId;
     static float eatPitch;
     static String status = "", capture;
     static Entity tEnt;
-    static BlockPos tPos, spawnerPos, leaveTo, shoreTo, brkPos, hideStart, sealPos, gPos;
+    static UUID tUuid;
+    static BlockPos tPos, spawnerPos, leaveTo, shoreTo, brkPos, gPos;
     static Item gCur;
     static Vec3d stuckPos = Vec3d.ZERO, lastPos = Vec3d.ZERO, exploreFrom = Vec3d.ZERO;
     static int[] exploreTo;
@@ -116,7 +125,7 @@ public class KeyFinder implements ClientModInitializer {
     static final Set<Long> cells = new HashSet<>();
     static final Set<Item> gTypes = new HashSet<>(), gBad = new HashSet<>();
     static final Map<String, Long> banned = new HashMap<>();
-    static final Map<BlockPos, BlockPos> spOf = new HashMap<>();
+    static final Map<String, Mem> mem = new LinkedHashMap<>();
     static final Map<String, Integer> binds = new LinkedHashMap<>(), KEYS = new LinkedHashMap<>();
     static final Map<String, Boolean> bindDown = new HashMap<>();
     static final List<Zone> zones = new ArrayList<>();
@@ -273,7 +282,8 @@ public class KeyFinder implements ClientModInitializer {
 
     static boolean inReach(MinecraftClient mc) {
         Vec3d eye = mc.player.getEyePos();
-        if (tEnt != null) {
+        if (tCart) {
+            if (tEnt == null || tEnt.isRemoved()) return false;
             Vec3d p = closest(tEnt.getBoundingBox(), eye);
             if (p.squaredDistanceTo(eye) > 2.8 * 2.8) return false;
             var hit = mc.world.raycast(new RaycastContext(eye, p, RaycastContext.ShapeType.COLLIDER,
@@ -291,7 +301,8 @@ public class KeyFinder implements ClientModInitializer {
     }
 
     static void interact(MinecraftClient mc) {
-        if (tEnt != null) {
+        if (tCart) {
+            if (tEnt == null || tEnt.isRemoved()) return;
             Vec3d hit = closest(tEnt.getBoundingBox(), mc.player.getEyePos());
             lookAt(mc, hit);
             mc.interactionManager.interactEntityAtLocation(mc.player, tEnt, new EntityHitResult(tEnt, hit), Hand.MAIN_HAND);
@@ -299,7 +310,7 @@ public class KeyFinder implements ClientModInitializer {
         } else if (tPos != null) useBlock(mc, tPos);
     }
 
-    static BlockPos goal() { return tEnt != null ? tEnt.getBlockPos() : tPos; }
+    static BlockPos goal() { return (tEnt != null && !tEnt.isRemoved()) ? tEnt.getBlockPos() : tPos; }
 
     static boolean air(MinecraftClient mc, BlockPos p) { return mc.world.getBlockState(p).isAir(); }
 
@@ -314,16 +325,16 @@ public class KeyFinder implements ClientModInitializer {
     }
 
     static void goTo(MinecraftClient mc) {
-        BlockPos g = tEnt != null ? goal() : near(mc, tPos, true);
+        BlockPos g = tCart ? goal() : near(mc, tPos, true);
         if (g != null) baritone(mc, "#goto " + g.getX() + " " + g.getY() + " " + g.getZ());
     }
 
     static void beginGo(MinecraftClient mc) {
-        st = St.GO; timeout = 0; glitch = 0; waterTicks = 0; brkTicks = 0; regoto = 0; breakSeen = false;
+        st = St.GO; timeout = 0; glitch = 0; waterTicks = 0; brkTicks = 0; regoto = 0; goneTicks = 0; breakSeen = false;
         stuckAt = tick; stuckPos = pos(mc); lastPos = stuckPos; lastProgress = tick;
     }
 
-    static String tkey() { return tEnt != null ? "e" + tEnt.getUuid() : "b" + (tPos == null ? 0 : tPos.asLong()); }
+    static String tkey() { return tCart && tUuid != null ? "e" + tUuid : "b" + (tPos == null ? 0 : tPos.asLong()); }
     static void banTarget(long ticks) { banned.put(tkey(), tick + ticks); }
     static boolean isBanned(String k) { return banned.getOrDefault(k, 0L) > tick; }
 
@@ -343,15 +354,30 @@ public class KeyFinder implements ClientModInitializer {
         return null;
     }
 
+    static void forget(String key) { mem.remove(key); }
+
+    static void setTarget(Tgt t) {
+        tEnt = t.ent(); tPos = t.pos(); spawnerPos = t.sp(); tCart = t.cart(); tUuid = t.uuid();
+    }
+
+    static void clearTarget() {
+        tEnt = null; tPos = null; spawnerPos = null; tCart = false; tUuid = null;
+    }
+
     static void markVisited(MinecraftClient mc) {
-        if (tEnt != null) { visEnts.add(tEnt.getUuid()); return; }
+        if (tCart) {
+            if (tUuid != null) visEnts.add(tUuid);
+            forget(tkey());
+            return;
+        }
         if (tPos == null) return;
         visBlocks.add(tPos);
+        forget(tkey());
         BlockState bs = mc.world.getBlockState(tPos);
         if (bs.isOf(Blocks.CHEST) && bs.get(ChestBlock.CHEST_TYPE) != ChestType.SINGLE) {
             for (Direction d : Direction.Type.HORIZONTAL) {
                 BlockPos n = tPos.offset(d);
-                if (mc.world.getBlockState(n).isOf(Blocks.CHEST)) visBlocks.add(n);
+                if (mc.world.getBlockState(n).isOf(Blocks.CHEST)) { visBlocks.add(n); forget("b" + n.asLong()); }
             }
         }
     }
@@ -371,12 +397,6 @@ public class KeyFinder implements ClientModInitializer {
             if (friends.contains(p.getName().getString().toLowerCase())) continue;
             if (p.distanceTo(mc.player) <= PLAYER_RADIUS) return true;
         }
-        return false;
-    }
-
-    static boolean hostileNear(MinecraftClient mc, double r) {
-        for (Entity e : mc.world.getEntities())
-            if (e instanceof HostileEntity h && h.isAlive() && h.distanceTo(mc.player) <= r) return true;
         return false;
     }
 
@@ -401,20 +421,23 @@ public class KeyFinder implements ClientModInitializer {
         }
         return -1;
     }
+        // ===== ПАМЯТЬ ЦЕЛЕЙ И ПОИСК =====
+    static boolean chunkLoaded(MinecraftClient mc, BlockPos p) {
+        return mc.world.getChunkManager().getWorldChunk(p.getX() >> 4, p.getZ() >> 4) != null;
+    }
 
-    static int trashHotbar(MinecraftClient mc) {
-        for (int i = 0; i < 9; i++) if (isTrash(mc.player.getInventory().getStack(i))) return i;
-        return -1;
-            }
-        // ===== ПОИСК ЦЕЛЕЙ =====
-    // все непосещённые вагонетки и сундуки у спавнера в прогруженной зоне, ближайшие первыми
+    static String tgtKey(Tgt t) { return t.cart() ? "e" + t.uuid() : "b" + t.pos().asLong(); }
+
+    // видим новые цели -> в память; исчезнувшие -> забываем; собираем список по близости
     static void scan(MinecraftClient mc) {
-        tgts.clear();
         Vec3d me = pos(mc);
+        Map<UUID, Entity> live = new HashMap<>();
         for (Entity e : mc.world.getEntities()) {
             if (!(e instanceof ChestMinecartEntity) || visEnts.contains(e.getUuid())) continue;
-            if (isBanned("e" + e.getUuid()) || inZone(e.getBlockPos())) continue;
-            tgts.add(new Tgt(e.getBlockPos(), e, findSpawner(mc, e.getBlockPos(), 8), Math.sqrt(e.squaredDistanceTo(me))));
+            live.put(e.getUuid(), e);
+            Mem m = mem.computeIfAbsent("e" + e.getUuid(), k -> new Mem());
+            m.cart = true; m.uuid = e.getUuid(); m.pos = e.getBlockPos();
+            if (m.sp == null && m.tries < 3) { m.tries++; m.sp = findSpawner(mc, m.pos, 8); }
         }
         int cx = mc.player.getBlockX() >> 4, cz = mc.player.getBlockZ() >> 4;
         for (int dx = -10; dx <= 10; dx++)
@@ -424,17 +447,69 @@ public class KeyFinder implements ClientModInitializer {
                 for (BlockEntity be : ch.getBlockEntities().values()) {
                     if (!(be instanceof ChestBlockEntity)) continue;
                     BlockPos q = be.getPos();
-                    if (visBlocks.contains(q) || noSpawner.contains(q) || isBanned("b" + q.asLong()) || inZone(q)) continue;
-                    BlockPos sp = spOf.get(q);
-                    if (sp == null) {
-                        sp = findSpawner(mc, q, 5);
-                        if (sp == null) { noSpawner.add(q.toImmutable()); continue; }
-                        spOf.put(q.toImmutable(), sp);
-                    }
-                    tgts.add(new Tgt(q.toImmutable(), null, sp, Math.sqrt(Vec3d.ofCenter(q).squaredDistanceTo(me))));
+                    if (visBlocks.contains(q) || noSpawner.contains(q)) continue;
+                    String k = "b" + q.asLong();
+                    if (mem.containsKey(k)) continue;
+                    BlockPos sp = findSpawner(mc, q, 5);
+                    if (sp == null) { noSpawner.add(q.toImmutable()); continue; }
+                    Mem m = new Mem();
+                    m.pos = q.toImmutable(); m.sp = sp;
+                    mem.put(k, m);
                 }
             }
+        // забываем то, чего уже нет (проверяем только там, где мир прогружен)
+        for (Iterator<Map.Entry<String, Mem>> it = mem.entrySet().iterator(); it.hasNext(); ) {
+            Mem m = it.next().getValue();
+            if (!chunkLoaded(mc, m.pos)) continue;
+            if (!m.cart) {
+                if (!mc.world.getBlockState(m.pos).isOf(Blocks.CHEST)) it.remove();
+            } else if (!live.containsKey(m.uuid)
+                && Math.hypot(me.x - m.pos.getX(), me.z - m.pos.getZ()) < 20) {
+                it.remove();
+            }
+        }
+        tgts.clear();
+        for (Mem m : mem.values()) {
+            String k = m.cart ? "e" + m.uuid : "b" + m.pos.asLong();
+            if (isBanned(k) || inZone(m.pos)) continue;
+            Entity e = m.cart ? live.get(m.uuid) : null;
+            BlockPos p = e != null ? e.getBlockPos() : m.pos;
+            tgts.add(new Tgt(p, e, m.sp, Math.sqrt(Vec3d.ofCenter(p).squaredDistanceTo(me)), m.cart, m.uuid));
+        }
         tgts.sort(Comparator.comparingDouble(Tgt::d));
+    }
+
+    // вагонетку по памяти нашли глазами: берём живой объект
+    static void resolveCart(MinecraftClient mc) {
+        if (!tCart || tUuid == null) return;
+        if (tEnt != null && !tEnt.isRemoved()) return;
+        tEnt = null;
+        for (Entity e : mc.world.getEntities())
+            if (e instanceof ChestMinecartEntity && e.getUuid().equals(tUuid)) {
+                tEnt = e; tPos = e.getBlockPos();
+                break;
+            }
+    }
+
+    // увидели цель заметно ближе: идём к ней, старая остаётся в памяти
+    static boolean trySwitch(MinecraftClient mc) {
+        if (tick < switchCool || tgts.isEmpty() || tPos == null) return false;
+        BlockPos cur = goal();
+        double curD = Math.sqrt(Vec3d.ofCenter(cur).squaredDistanceTo(pos(mc)));
+        if (curD < 10) return false;
+        String ck = tkey();
+        for (Tgt t : tgts) {
+            if (tgtKey(t).equals(ck)) continue;
+            if (t.d() >= curD - SWITCH_GAP) return false;
+            if (waterAbove(mc, t.pos())) continue;
+            say(mc, "вижу ближе (" + (int) t.d() + " м), старую запомнил: " + cur.toShortString());
+            setTarget(t);
+            switchCool = tick + 60;
+            goTo(mc);
+            beginGo(mc);
+            return true;
+        }
+        return false;
     }
 
     // умное исследование: карта клеток 64x64, идём в ближайшую непосещённую
@@ -502,7 +577,7 @@ public class KeyFinder implements ClientModInitializer {
             if (d < bd) { bd = d; be = null; bp = q.toImmutable(); }
         }
         if (be == null && bp == null) return false;
-        tEnt = be;
+        tEnt = be; tCart = be != null; tUuid = be != null ? be.getUuid() : null;
         tPos = be != null ? be.getBlockPos() : bp;
         return true;
     }
@@ -518,6 +593,7 @@ public class KeyFinder implements ClientModInitializer {
     static void showStats(MinecraftClient mc) {
         say(mc, "Сессия: " + fmt(cnt) + ", время " + hm(workTicks / 20));
         say(mc, "Всего: " + fmt(tot) + ", время " + hm(baseSecs + workTicks / 20));
+        say(mc, "В памяти целей: " + mem.size());
     }
 
     static void saveStats() {
@@ -574,7 +650,6 @@ public class KeyFinder implements ClientModInitializer {
             case LEAVE -> { status = "Приват, ухожу"; statusColor = RED; }
             case SHORE -> { status = "Тону, плыву к берегу"; statusColor = RED; }
             case HEAL -> { status = "Лечусь на спавне"; statusColor = AQUA; }
-            case HIDE -> { status = "Прячусь от мобов"; statusColor = RED; }
             case SPARE -> { status = "Меняю кирку"; statusColor = YELLOW; }
             case GRIND -> { status = "Точу печки на опыт"; statusColor = AQUA; }
         }
@@ -704,7 +779,7 @@ public class KeyFinder implements ClientModInitializer {
                 resetStats();
                 enabled = true; grindMode = false; st = St.SEARCH; wait = 0; privHit = false; escRepeat = false;
                 pendingLoot = false; lootTook = false; swimTicks = 0; shoreTo = null; healing = false;
-                exploreTo = null; spareMode = false; workTicks = 0; hideCool = 0; trail.clear();
+                exploreTo = null; spareMode = false; workTicks = 0; switchCool = 0; clearTarget(); trail.clear();
                 int sel = mc.player.getInventory().getSelectedSlot();
                 mainPick = -1;
                 if (mc.player.getInventory().getStack(sel).isIn(ItemTags.PICKAXES)) mainPick = sel;
@@ -720,7 +795,7 @@ public class KeyFinder implements ClientModInitializer {
             case "stop" -> stopAll(mc, "ВЫКЛ");
             case "reset" -> {
                 visBlocks.clear(); visEnts.clear(); banned.clear(); zones.clear(); noSpawner.clear();
-                spOf.clear(); cells.clear(); exploreTo = null;
+                mem.clear(); cells.clear(); exploreTo = null;
                 say(mc, "память очищена");
             }
             case "stats" -> showStats(mc);
@@ -793,7 +868,7 @@ public class KeyFinder implements ClientModInitializer {
         for (Zone z : zones)
             if (Math.hypot(me.getX() - z.c.getX(), me.getZ() - z.c.getZ()) <= z.r) { hit = z; break; }
         if (hit != null) hit.r = Math.min(80, hit.r + 8); else zones.add(new Zone(me, 20));
-        if (tEnt != null || tPos != null) banTarget(12000);
+        if (tPos != null) banTarget(12000);
         spawnerPos = null;
         baritone(mc, "#stop");
         leaveTo = null;
@@ -830,7 +905,7 @@ public class KeyFinder implements ClientModInitializer {
             }
         } else { brkTicks = 0; brkPos = null; }
         return false;
-        }
+    }
         // ===== HUD =====
     static boolean inBox(double mx, double my, int x, int y, int w, int h) {
         return mx >= x && mx <= x + w && my >= y && my <= y + h;
@@ -906,7 +981,7 @@ public class KeyFinder implements ClientModInitializer {
             ctx.drawTextWithShadow(tr, lines[i], hudX + 5, hudY + 4 + i * 11, cols[i]);
         if (chat) ctx.drawTextWithShadow(tr, "тяни мышкой", hudX, hudY + ph + 2, 0xFFAAAAAA);
 
-        // подсветка: непосещённые цели со стрелкой и расстоянием
+        // подсветка: цели из памяти со стрелкой и расстоянием
         if (enabled && !tgts.isEmpty()) {
             int ty = hudY + ph + 16, n = 0;
             Vec3d me = pos(mc);
@@ -914,8 +989,8 @@ public class KeyFinder implements ClientModInitializer {
                 if (n++ >= 6) break;
                 int d = (int) Math.sqrt(Vec3d.ofCenter(t.pos()).squaredDistanceTo(me));
                 int col = d <= 20 ? GREEN : d <= 40 ? YELLOW : RED;
-                ctx.drawTextWithShadow(tr, arrow(mc, t.pos()) + " " + d + "м " + (t.ent() != null ? "вагонетка" : "сундук"),
-                    hudX + 2, ty, col);
+                String name = (t.cart() ? "вагонетка" : "сундук") + (t.cart() && t.ent() == null ? " (помню)" : "");
+                ctx.drawTextWithShadow(tr, arrow(mc, t.pos()) + " " + d + "м " + name, hudX + 2, ty, col);
                 ty += 11;
             }
         }
@@ -978,7 +1053,7 @@ public class KeyFinder implements ClientModInitializer {
                 if (p.length == 2 && Arrays.asList(ACTIONS).contains(p[0])) binds.put(p[0], Integer.parseInt(p[1].trim()));
             }
         } catch (Exception ignored) {}
-                }
+    }
         // ===== ИНИЦИАЛИЗАЦИЯ =====
     public void onInitializeClient() {
         loadHud(); loadFriends(); loadBinds(); loadStats();
@@ -1113,13 +1188,6 @@ public class KeyFinder implements ClientModInitializer {
                         st = St.EAT; eatStep = 0;
                         return;
                     }
-                    if (tick >= hideCool && !mc.player.isTouchingWater() && hostileNear(mc, 8)) {
-                        baritone(mc, "#stop"); releaseKeys(mc);
-                        st = St.HIDE; hStep = 0; timeout = 0; sealPos = null;
-                        hideStart = mc.player.getBlockPos();
-                        say(mc, "мобы рядом, прячусь");
-                        return;
-                    }
                     if (mainPick >= 0 && tick >= spareFail) {
                         if (!spareMode) {
                             ItemStack mp = mc.player.getInventory().getStack(mainPick);
@@ -1148,30 +1216,45 @@ public class KeyFinder implements ClientModInitializer {
             switch (st) {
                 case SEARCH -> {
                     if (grindMode) { st = St.GRIND; gStep = 0; gTries = 0; return; }
-                    tEnt = null; tPos = null; spawnerPos = null;
+                    clearTarget();
                     scan(mc);
                     if (tgts.isEmpty()) { explore(mc); wait = 30; return; }
-                    Tgt t = tgts.get(0);
-                    tEnt = t.ent(); tPos = t.pos(); spawnerPos = t.sp();
+                    setTarget(tgts.get(0));
                     exploreTo = null;
+                    if (spawnerPos == null && tEnt != null) spawnerPos = findSpawner(mc, tEnt.getBlockPos(), 8);
                     if (waterAbove(mc, tPos)) {
                         banTarget(1000000);
                         say(mc, "цель под водой, пропускаю: " + tPos.toShortString());
-                        tEnt = null; tPos = null; spawnerPos = null;
+                        clearTarget();
                         wait = 5;
                         return;
                     }
-                    say(mc, (tEnt != null ? "вагонетка: " : "сундук: ") + tPos.toShortString());
+                    say(mc, (tCart ? "вагонетка: " : "сундук: ") + tPos.toShortString()
+                        + (tCart && tEnt == null ? " (по памяти)" : ""));
                     goTo(mc);
                     beginGo(mc);
                 }
                 case GO -> {
-                    if (tEnt != null && tEnt.isRemoved()) { markVisited(mc); st = St.SEARCH; return; }
+                    if (tCart) {
+                        if (tEnt != null && tEnt.isRemoved()) tEnt = null;
+                        if (tEnt == null && tick % 10 == 0) resolveCart(mc);
+                        if (tEnt == null) {
+                            double hd = Math.hypot(mc.player.getX() - (tPos.getX() + 0.5), mc.player.getZ() - (tPos.getZ() + 0.5));
+                            if (hd < 6 && ++goneTicks > 60) {
+                                say(mc, "вагонетки там уже нет, забываю");
+                                forget(tkey());
+                                baritone(mc, "#stop");
+                                clearTarget(); st = St.SEARCH; wait = 10;
+                                return;
+                            }
+                        } else goneTicks = 0;
+                    }
                     if (inReach(mc)) { baritone(mc, "#stop"); st = St.OPEN; attempts = 0; wait = 3; return; }
+                    if (tick % 20 == 0 && trySwitch(mc)) return;
                     timeout++;
                     if (mc.player.isTouchingWater()) waterTicks++; else waterTicks = 0;
                     if (waterTicks > 400) { giveUp(mc, "долго в воде, меняю цель", 12000); return; }
-                    if (timeout > 3600) { giveUp(mc, "не дошёл, меняю цель", 12000); return; }
+                    if (timeout > 7200) { giveUp(mc, "не дошёл, меняю цель", 12000); return; }
                     Vec3d pn = pos(mc);
                     if (mc.interactionManager.isBreakingBlock()) { breakSeen = true; lastProgress = tick; }
                     if (pn.distanceTo(lastPos) > 0.2) { lastPos = pn; lastProgress = tick; }
@@ -1212,7 +1295,7 @@ public class KeyFinder implements ClientModInitializer {
                 case LOOT -> {
                     if (mc.currentScreen instanceof GenericContainerScreen scr) lootStep(mc, scr);
                     else { markVisited(mc); afterTarget(mc); }
-            }
+                    }
                                     case EC -> {
                     if (ecStep == 0) { cmd(mc, "ec"); ecStep = 1; timeout = 0; wait = 15; return; }
                     timeout++;
@@ -1410,76 +1493,8 @@ public class KeyFinder implements ClientModInitializer {
                         cmd(mc, "home 1");
                         stopAll(mc, "тону, телепорт на /home 1, выключаюсь");
                     }
-            }
-                                        case HIDE -> {
-                    timeout++;
-                    BlockPos feet = mc.player.getBlockPos();
-                    switch (hStep) {
-                        case 0 -> { // проверяем, что копать безопасно
-                            for (int dy = 1; dy <= 4; dy++)
-                                if (!mc.world.getFluidState(hideStart.down(dy)).isEmpty()) {
-                                    hideCool = tick + 600; st = St.SEARCH; wait = 10;
-                                    say(mc, "под ногами жидкость, не прячусь");
-                                    return;
-                                }
-                            if (digSlot() >= 0) mc.player.getInventory().setSelectedSlot(digSlot());
-                            hStep = 1; wait = 2;
-                        }
-                        case 1 -> { // копаем вниз на 3 блока
-                            if (feet.getY() <= hideStart.getY() - 3 && mc.player.isOnGround()) {
-                                hStep = 2; sealTries = 0; wait = 4;
-                                return;
-                            }
-                            if (timeout > 300) { hideCool = tick + 600; st = St.SEARCH; wait = 10; return; }
-                            BlockPos below = feet.down();
-                            if (air(mc, below)) return; // падаем
-                            lookAt(mc, Vec3d.ofCenter(below));
-                            mc.interactionManager.updateBlockBreakingProgress(below, Direction.UP);
-                            mc.player.swingHand(Hand.MAIN_HAND);
-                        }
-                        case 2 -> { // закрываем яму булыжником сверху
-                            int slot = trashHotbar(mc);
-                            if (slot == -1 || sealTries++ > 8) { hStep = 3; hideQuiet = 0; return; }
-                            mc.player.getInventory().setSelectedSlot(slot);
-                            BlockPos place = feet.up(2);
-                            if (!air(mc, place)) { sealPos = place.toImmutable(); hStep = 3; hideQuiet = 0; return; }
-                            for (Direction d : Direction.Type.HORIZONTAL) {
-                                BlockPos wall = place.offset(d);
-                                if (!mc.world.getBlockState(wall).isSolidBlock(mc.world, wall)) continue;
-                                Direction face = d.getOpposite();
-                                Vec3d hp = Vec3d.ofCenter(wall).offset(face, 0.5);
-                                lookAt(mc, hp);
-                                mc.interactionManager.interactBlock(mc.player, Hand.MAIN_HAND, new BlockHitResult(hp, face, wall, false));
-                                break;
-                            }
-                            wait = 5;
-                        }
-                        case 3 -> { // ждём, пока мобы уйдут
-                            if (hostileNear(mc, 12)) hideQuiet = 0; else hideQuiet++;
-                            if (hideQuiet > 100 || timeout > 1200) hStep = 4;
-                        }
-                        case 4 -> { // ломаем крышку и выходим
-                            if (sealPos != null && !air(mc, sealPos)) {
-                                if (digSlot() >= 0) mc.player.getInventory().setSelectedSlot(digSlot());
-                                lookAt(mc, Vec3d.ofCenter(sealPos));
-                                mc.interactionManager.updateBlockBreakingProgress(sealPos, Direction.DOWN);
-                                mc.player.swingHand(Hand.MAIN_HAND);
-                                if (timeout > 1600) { hStep = 5; timeout = 0; baritone(mc, "#goto " + hideStart.getX() + " " + hideStart.getY() + " " + hideStart.getZ()); }
-                                return;
-                            }
-                            baritone(mc, "#goto " + hideStart.getX() + " " + hideStart.getY() + " " + hideStart.getZ());
-                            hStep = 5; timeout = 0;
-                        }
-                        default -> {
-                            if (feet.getY() >= hideStart.getY() - 1 || timeout > 400) {
-                                baritone(mc, "#stop");
-                                hideCool = tick + 400; exploreTo = null;
-                                st = St.SEARCH; wait = 10;
-                            }
-                        }
-                    }
-                }
-                case SPARE -> {
+                                                                                         }
+                                    case SPARE -> {
                     switch (spStep) {
                         case 0 -> { mc.player.getInventory().setSelectedSlot(mainPick); spStep = 1; wait = 5; }
                         case 1 -> { swapHands(mc); spStep = 2; wait = 10; }
@@ -1581,4 +1596,4 @@ public class KeyFinder implements ClientModInitializer {
             }
         });
     }
-                    }
+                                                                    }
