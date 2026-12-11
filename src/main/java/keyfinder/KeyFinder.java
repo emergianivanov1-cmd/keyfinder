@@ -66,6 +66,7 @@ public class KeyFinder implements ClientModInitializer {
     // ===== НАСТРОЙКИ =====
     static final int PLAYER_RADIUS = 65, STUCK_TICKS = 300, MIN_EFF = 1;
     static final int MAX_DIST = 500;    // цели дальше этого игнорируем
+    static final int LIM = 15900;       // граница: бартер начинается с 16000 по X или Z
     static final int SHRIEK_R = 16;     // зона вокруг крикуна, где цели пропускаем
     static final int DANGER_R = 20;     // ближе этого к крикуну: стоп и назад
     static final int SNEAK_R = 32;      // ближе этого к крикуну: крадёмся
@@ -226,7 +227,7 @@ public class KeyFinder implements ClientModInitializer {
     static boolean droppable(ItemStack s) {
         return !s.isEmpty() && gTypes.contains(s.getItem()) && !gBad.contains(s.getItem())
             && !s.isDamageable() && !enchanted(s);
-}
+    }
         // ===== УТИЛИТЫ =====
     static Path cfg(String n) { return FabricLoader.getInstance().getConfigDir().resolve(n); }
 
@@ -320,6 +321,10 @@ public class KeyFinder implements ClientModInitializer {
     static BlockPos goal() { return (tEnt != null && !tEnt.isRemoved()) ? tEnt.getBlockPos() : tPos; }
 
     static boolean air(MinecraftClient mc, BlockPos p) { return mc.world.getBlockState(p).isAir(); }
+
+    // граница мира: бартер начинается с 16000 по X или Z
+    static int cl(double v) { return (int) Math.max(-LIM, Math.min(LIM, v)); }
+    static boolean outside(double x, double z) { return Math.abs(x) > LIM || Math.abs(z) > LIM; }
 
     // куда встать рядом с блоком (сверху или сбоку)
     static BlockPos near(MinecraftClient mc, BlockPos g, boolean upFirst) {
@@ -471,7 +476,7 @@ public class KeyFinder implements ClientModInitializer {
             if (s.isIn(ItemTags.PICKAXES) && s.isDamageable() && s.getMaxDamage() - s.getDamage() > 30) return i;
         }
         return -1;
-                                                                                }
+    }
         // ===== ПАМЯТЬ ЦЕЛЕЙ И ПОИСК =====
     static boolean chunkLoaded(MinecraftClient mc, BlockPos p) {
         return mc.world.getChunkManager().getWorldChunk(p.getX() >> 4, p.getZ() >> 4) != null;
@@ -538,8 +543,8 @@ public class KeyFinder implements ClientModInitializer {
             BlockPos p = e != null ? e.getBlockPos() : m.pos;
             Vec3d c = Vec3d.ofCenter(p);
             double d = Math.sqrt(c.squaredDistanceTo(me));
-            // дальше 500, в глубокой тьме или путь мимо крикуна: игнорируем
-            if (d > MAX_DIST || deepDark(mc, p) || lineRisky(me, c)) continue;
+            // дальше 500, за границей 16к, в глубокой тьме или путь мимо крикуна: игнорируем
+            if (d > MAX_DIST || outside(p.getX(), p.getZ()) || deepDark(mc, p) || lineRisky(me, c)) continue;
             tgts.add(new Tgt(p, e, m.sp, d, m.cart, m.uuid));
         }
         tgts.sort(Comparator.comparingDouble(Tgt::d));
@@ -582,9 +587,10 @@ public class KeyFinder implements ClientModInitializer {
     static long cellKey(int cx, int cz) { return ((long) cx << 32) ^ (cz & 0xffffffffL); }
     static int cellOf(double v) { return Math.floorDiv((int) Math.floor(v), 64); }
 
-    // клетка опасна: рядом крикун, глубокая тьма или путь к ней идёт мимо крикуна
+    // клетка опасна: за границей 16к, рядом крикун, глубокая тьма или путь к ней идёт мимо крикуна
     static boolean cellBad(MinecraftClient mc, int cx, int cz, Vec3d me) {
         double x = cx * 64 + 32, z = cz * 64 + 32;
+        if (outside(x, z)) return true;
         for (BlockPos s : shriekers)
             if (Math.hypot(s.getX() - x, s.getZ() - z) < 64) return true;
         if (deepDark(mc, new BlockPos((int) x, (int) me.y, (int) z))) return true;
@@ -618,7 +624,7 @@ public class KeyFinder implements ClientModInitializer {
             if (ns != null && tick >= awayCool) { // всё вокруг опасно: уходим от ближайшего крикуна
                 double vx = me.x - ns.getX(), vz = me.z - ns.getZ();
                 double l = Math.max(1.0, Math.hypot(vx, vz));
-                baritone(mc, "#goto " + (int) (me.x + vx / l * 60) + " " + (int) (me.z + vz / l * 60));
+                baritone(mc, "#goto " + cl(me.x + vx / l * 60) + " " + cl(me.z + vz / l * 60));
                 awayCool = tick + 600;
             }
             return;
@@ -742,7 +748,7 @@ public class KeyFinder implements ClientModInitializer {
             case SPARE -> { status = "Меняю кирку"; statusColor = YELLOW; }
             case GRIND -> { status = "Точу печки на опыт"; statusColor = AQUA; }
         }
-                }
+                        }
         // ===== КОМАНДЫ =====
     static void stopAll(MinecraftClient mc, String msg) {
         if (enabled) endSession();
@@ -1233,7 +1239,7 @@ public class KeyFinder implements ClientModInitializer {
                 }
             }
         } catch (Exception ignored) {}
-                 }
+        }
         // ===== ИНИЦИАЛИЗАЦИЯ =====
     public void onInitializeClient() {
         loadHud(); loadFriends(); loadBinds(); loadStats(); loadMem();
@@ -1375,6 +1381,16 @@ public class KeyFinder implements ClientModInitializer {
                 if (healing && st == St.SEARCH) st = St.HEAL;
                 boolean free = !healing && !grindMode && (st == St.SEARCH || st == St.GO || st == St.SPAWNER);
                 if (free) {
+                    // вышли за границу 16к (бартер): возвращаемся на линию
+                    if (outside(mc.player.getX(), mc.player.getZ())) {
+                        baritone(mc, "#stop"); releaseKeys(mc);
+                        clearTarget();
+                        leaveTo = new BlockPos(cl(mc.player.getX()), mc.player.getBlockY(), cl(mc.player.getZ()));
+                        baritone(mc, "#goto " + leaveTo.getX() + " " + leaveTo.getZ());
+                        st = St.LEAVE; timeout = 0; leaveText = "За границей 16к, возвращаюсь";
+                        say(mc, "за границей " + LIM + ", возвращаюсь");
+                        return;
+                    }
                     if (swimTicks > 100 || (mc.player.isTouchingWater() && mc.player.getAir() < 150)) {
                         baritone(mc, "#stop"); releaseKeys(mc);
                         st = St.SHORE; shoreTo = null; timeout = 0;
@@ -1506,7 +1522,7 @@ public class KeyFinder implements ClientModInitializer {
                 case LOOT -> {
                     if (mc.currentScreen instanceof GenericContainerScreen scr) lootStep(mc, scr);
                     else { markVisited(mc); afterTarget(mc); }
-                }
+                            }
                                     case EC -> {
                     if (ecStep == 0) { cmd(mc, "ec"); ecStep = 1; timeout = 0; wait = 15; return; }
                     timeout++;
@@ -1713,7 +1729,7 @@ public class KeyFinder implements ClientModInitializer {
                         cmd(mc, "home 1");
                         stopAll(mc, "тону, телепорт на /home 1, выключаюсь");
                     }
-                                }
+                                         }
                                     case SPARE -> {
                     switch (spStep) {
                         case 0 -> { mc.player.getInventory().setSelectedSlot(mainPick); spStep = 1; wait = 5; }
@@ -1816,4 +1832,4 @@ public class KeyFinder implements ClientModInitializer {
             }
         });
     }
-                                                                    }
+                                    }
