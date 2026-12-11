@@ -5,7 +5,7 @@
   "name": "KeyFinder",
   "environment": "client",
   "entrypoints": {
-    "client": ["keyfinder.KeyFinder"]
+        "client": ["keyfinder.KeyFinder", "keyfinder.KFMenuInit"]
   },
   "depends": {
     "fabricloader": ">=0.16.0",
