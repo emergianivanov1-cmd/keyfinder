@@ -226,7 +226,7 @@ public class KeyFinder implements ClientModInitializer {
     static boolean droppable(ItemStack s) {
         return !s.isEmpty() && gTypes.contains(s.getItem()) && !gBad.contains(s.getItem())
             && !s.isDamageable() && !enchanted(s);
-    }
+}
         // ===== УТИЛИТЫ =====
     static Path cfg(String n) { return FabricLoader.getInstance().getConfigDir().resolve(n); }
 
@@ -471,7 +471,7 @@ public class KeyFinder implements ClientModInitializer {
             if (s.isIn(ItemTags.PICKAXES) && s.isDamageable() && s.getMaxDamage() - s.getDamage() > 30) return i;
         }
         return -1;
-                             }
+                                                                                }
         // ===== ПАМЯТЬ ЦЕЛЕЙ И ПОИСК =====
     static boolean chunkLoaded(MinecraftClient mc, BlockPos p) {
         return mc.world.getChunkManager().getWorldChunk(p.getX() >> 4, p.getZ() >> 4) != null;
@@ -1037,7 +1037,7 @@ public class KeyFinder implements ClientModInitializer {
             }
         } else { brkTicks = 0; brkPos = null; }
         return false;
-    }
+        }
         // ===== HUD =====
     static boolean inBox(double mx, double my, int x, int y, int w, int h) {
         return mx >= x && mx <= x + w && my >= y && my <= y + h;
@@ -1233,7 +1233,7 @@ public class KeyFinder implements ClientModInitializer {
                 }
             }
         } catch (Exception ignored) {}
-    }
+                 }
         // ===== ИНИЦИАЛИЗАЦИЯ =====
     public void onInitializeClient() {
         loadHud(); loadFriends(); loadBinds(); loadStats(); loadMem();
@@ -1506,7 +1506,8 @@ public class KeyFinder implements ClientModInitializer {
                 case LOOT -> {
                     if (mc.currentScreen instanceof GenericContainerScreen scr) lootStep(mc, scr);
                     else { markVisited(mc); afterTarget(mc); }
-                                               case EC -> {
+                }
+                                    case EC -> {
                     if (ecStep == 0) { cmd(mc, "ec"); ecStep = 1; timeout = 0; wait = 15; return; }
                     timeout++;
                     if (mc.currentScreen instanceof GenericContainerScreen scr) {
@@ -1712,8 +1713,7 @@ public class KeyFinder implements ClientModInitializer {
                         cmd(mc, "home 1");
                         stopAll(mc, "тону, телепорт на /home 1, выключаюсь");
                     }
-                                         }
-                                                   }
+                                }
                                     case SPARE -> {
                     switch (spStep) {
                         case 0 -> { mc.player.getInventory().setSelectedSlot(mainPick); spStep = 1; wait = 5; }
@@ -1816,4 +1816,4 @@ public class KeyFinder implements ClientModInitializer {
             }
         });
     }
-                                              }
+                                                                    }
