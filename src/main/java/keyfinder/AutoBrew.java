@@ -41,6 +41,19 @@ public class AutoBrew {
         new Rec("Огнестойкость", new Item[]{Items.NETHER_WART, Items.MAGMA_CREAM, Items.REDSTONE}, new String[]{"адск", "магм", "редст"})
     };
     static final int PRESSES = 15;
+    static int key = 66; // клавиша B
+
+    static void save() {
+        try { java.nio.file.Files.writeString(KeyFinder.cfg("keyfinder_autobrew.txt"), key + "," + rec); } catch (Exception ignored) {}
+    }
+
+    static void load() {
+        try {
+            String[] p = java.nio.file.Files.readString(KeyFinder.cfg("keyfinder_autobrew.txt")).trim().split(",");
+            key = Integer.parseInt(p[0]);
+            rec = Math.max(0, Math.min(R.length - 1, Integer.parseInt(p[1])));
+        } catch (Exception ignored) {}
+    }
 
     static boolean on;
     static int rec, wait, curT, needBottles, fgLast = -1, fg, lastSlot = -1, lastCnt;
@@ -235,8 +248,7 @@ public class AutoBrew {
         KeyFinder.say(m, "Авто варка: стоек 6, верхних сундуков " + top.size() + ", нижних " + bot.size() + ", запасных " + dump.size());
         return true;
     }
-
-    // ===== КРУГ =====
+        // ===== КРУГ =====
     static void lap() {
         act(0, m -> {
             status = "Проверка";
@@ -535,4 +547,4 @@ public class AutoBrew {
         }
         act(0, m -> inject(AutoBrew::lap));
     }
-                           }
+                          }
