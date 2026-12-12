@@ -13,10 +13,11 @@ public class AutoBrewInit implements ClientModInitializer {
 
     @Override
     public void onInitializeClient() {
+        AutoBrew.load();
         ClientTickEvents.END_CLIENT_TICK.register(mc -> {
             AutoBrew.tick(mc);
-            if (mc.player == null || mc.currentScreen != null) return;
-            boolean d = GLFW.glfwGetKey(mc.getWindow().getHandle(), GLFW.GLFW_KEY_B) == GLFW.GLFW_PRESS;
+            if (mc.player == null || mc.currentScreen != null || AutoBrew.key < 0) return;
+            boolean d = GLFW.glfwGetKey(mc.getWindow().getHandle(), AutoBrew.key) == GLFW.GLFW_PRESS;
             if (d && !kd) AutoBrew.toggle(mc);
             kd = d;
         });
@@ -28,8 +29,9 @@ public class AutoBrewInit implements ClientModInitializer {
                     .then(ClientCommandManager.argument("n", IntegerArgumentType.integer(1, AutoBrew.R.length))
                         .executes(ctx -> {
                             AutoBrew.rec = IntegerArgumentType.getInteger(ctx, "n") - 1;
+                            AutoBrew.save();
                             KeyFinder.say(MinecraftClient.getInstance(), "Авто варка: рецепт " + AutoBrew.R[AutoBrew.rec].name());
                             return 1;
                         })))));
     }
-              }
+                                }
