@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "keyfinder",
   "version": "${version}",
-  "name": "KeyFinder",
+  "name": "RWCore client",
   "environment": "client",
   "entrypoints": {
     "client": ["keyfinder.KeyFinder", "keyfinder.KFMenuInit", "keyfinder.AutoBrewInit", "keyfinder.QuestInit"]
