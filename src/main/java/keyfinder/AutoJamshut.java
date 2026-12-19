@@ -47,7 +47,6 @@ public class AutoJamshut {
         if (KeyFinder.enabled) KeyFinder.handle("stop");
         section = sec; restarts = 0; deadT = 0; submitted = false; lastKey = ""; homePos = null;
         AutoBrew.q.clear(); AutoBrew.buf = null; AutoBrew.wait = 0; AutoBrew.curT = 0;
-        AutoBrew.tag = "Auto Jamshut";
         AutoBrew.on = true; running = true;
         say(m, "quest " + sec);
         plan();
@@ -97,7 +96,7 @@ public class AutoJamshut {
             if (new ItemStack(it).getName().getString().equalsIgnoreCase(n)) return it;
         return null;
     }
-      static boolean read(MinecraftClient m) {
+        static boolean read(MinecraftClient m) {
         ScreenHandler h = AutoBrew.hs(m);
         if (!AutoBrew.isCont(h)) { running = false; AutoBrew.stop(m, "меню квестов не открылось"); return false; }
         int s = lastSlot(h);
@@ -180,7 +179,7 @@ public class AutoJamshut {
             chests.add(q);
         }
     }
-      static boolean hasTag(MinecraftClient m, TagKey<Item> t) {
+        static boolean hasTag(MinecraftClient m, TagKey<Item> t) {
         for (int i = 0; i < 36; i++) if (m.player.getInventory().getStack(i).isIn(t)) return true;
         return false;
     }
