@@ -16,6 +16,7 @@ public class AutoBrewInit implements ClientModInitializer {
         AutoBrew.load();
         ClientTickEvents.END_CLIENT_TICK.register(mc -> {
             AutoBrew.tick(mc);
+            AutoJamshut.tick(mc);
             if (mc.player == null || mc.currentScreen != null || AutoBrew.key < 0) return;
             boolean d = GLFW.glfwGetKey(mc.getWindow().getHandle(), AutoBrew.key) == GLFW.GLFW_PRESS;
             if (d && !kd) AutoBrew.toggle(mc);
@@ -34,4 +35,4 @@ public class AutoBrewInit implements ClientModInitializer {
                             return 1;
                         })))));
     }
-                                }
+}
