@@ -1,16 +1,23 @@
 package keyfinder;
 
+import net.minecraft.client.MinecraftClient;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
+import net.minecraft.item.Items;
+import net.minecraft.recipe.Ingredient;
+import net.minecraft.recipe.RecipeEntry;
 import net.minecraft.registry.Registries;
 import net.minecraft.util.Identifier;
 
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 public class JamshutItems {
     static final Map<String, String> RU = new HashMap<>();
     static final Map<String, String> BLOCK_ID = new HashMap<>();
+    static final Map<Item, Item> CRAFT_FALLBACK = new HashMap<>();
 
     static String norm(String s) { return s.trim().toLowerCase().replace('ё', 'е'); }
 
@@ -47,6 +54,7 @@ public class JamshutItems {
         a("Красная пыль", "redstone");
         a("Редстоун", "redstone");
         a("Лазурит", "lapis_lazuli");
+        a("Дубовая дверь", "oak_door");
 
         b("coal", "coal_ore");
         b("iron_ingot", "iron_ore");
@@ -57,6 +65,11 @@ public class JamshutItems {
         b("emerald", "emerald_ore");
         b("redstone", "redstone_ore");
         b("lapis_lazuli", "lapis_ore");
+
+        CRAFT_FALLBACK.put(Items.OAK_DOOR, Items.OAK_PLANKS);
+        CRAFT_FALLBACK.put(Items.OAK_PLANKS, Items.OAK_LOG);
+        CRAFT_FALLBACK.put(Items.BIRCH_PLANKS, Items.BIRCH_LOG);
+        CRAFT_FALLBACK.put(Items.SPRUCE_PLANKS, Items.SPRUCE_LOG);
     }
 
     static Item find(String name) {
@@ -74,5 +87,36 @@ public class JamshutItems {
         if (item == null) return "stone";
         String id = Registries.ITEM.getId(item).getPath();
         return BLOCK_ID.getOrDefault(id, id);
+    }
+
+    // Все ингредиенты для крафта предмета (сначала из рецептов клиента, потом фолбэк)
+    static List<Item> ingredientsFor(MinecraftClient m, Item result) {
+        List<Item> out = new ArrayList<>();
+        if (result == null) return out;
+
+        if (m != null && m.world != null) {
+            try {
+                var mgr = m.world.getRecipeManager();
+                for (RecipeEntry<?> entry : mgr.values()) {
+                    var res = entry.value().getResult(m.world.getRegistryManager());
+                    if (res != null && res.isOf(result)) {
+                        for (Ingredient ing : entry.value().getIngredients()) {
+                            for (ItemStack st : ing.getMatchingStacks()) {
+                                if (!st.isEmpty() && !out.contains(st.getItem())) {
+                                    out.add(st.getItem());
+                                }
+                            }
+                        }
+                        if (!out.isEmpty()) return out;
+                    }
+                }
+            } catch (Throwable ignored) {
+                // на серверах/маппингах 1.21.11 состав рецептов может быть скрыт
+            }
+        }
+
+        Item fb = CRAFT_FALLBACK.get(result);
+        if (fb != null) out.add(fb);
+        return out;
     }
 }
