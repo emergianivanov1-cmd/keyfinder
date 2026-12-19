@@ -232,7 +232,7 @@ public class KeyFinder implements ClientModInitializer {
     static Path cfg(String n) { return FabricLoader.getInstance().getConfigDir().resolve(n); }
 
     static void say(MinecraftClient mc, String m) {
-        if (mc.player != null) mc.player.sendMessage(Text.literal("[KeyFinder] " + m), false);
+        Text.literal("[RWCore client] " + m)
     }
 
     static void log(String s) {
