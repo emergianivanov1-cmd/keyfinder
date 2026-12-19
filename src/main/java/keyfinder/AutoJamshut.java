@@ -20,6 +20,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -312,7 +313,7 @@ public class AutoJamshut {
             || s.isIn(ItemTags.SHOVELS);
     }
 
-    static void sweep(int mode) { // 0=items, 1=tool, 2=food, 3=craftIng, 4=cobble, 5=deposit
+    static void sweep(int mode) {
         AutoBrew.act(0, m -> {
             findChests(m);
             List<BlockPos> list = new ArrayList<>(chests);
@@ -338,7 +339,7 @@ public class AutoJamshut {
                 if (mode == 5) {
                     AutoBrew.moveLoop(false, AutoJamshut::depositItem, 0);
                 } else {
-                    var pred = mode == 0 ? (java.util.function.Predicate<ItemStack>) AutoJamshut::wantItem
+                    Predicate<ItemStack> pred = mode == 0 ? AutoJamshut::wantItem
                         : mode == 1 ? AutoJamshut::wantTool
                         : mode == 2 ? AutoJamshut::wantFood
                         : mode == 3 ? AutoJamshut::wantCraftIng
@@ -409,7 +410,6 @@ public class AutoJamshut {
                 return;
             }
 
-            // раскладываем ингредиент в сетку 1..9 (если пусто)
             int ingSlot = findInvSlot(m, craftIngredient);
             if (ingSlot >= 0) {
                 for (int i = 1; i <= 9; i++) {
@@ -422,7 +422,6 @@ public class AutoJamshut {
                 }
             }
 
-            // кладём булыжник в слоты хотбара 0..8 (сколько есть, без добивки до 9)
             int cobbleCount = 0;
             int base = h.slots.size() - 9;
             for (int b = 0; b < 9; b++) {
@@ -442,7 +441,6 @@ public class AutoJamshut {
             int buttons = Math.max(1, Math.min(9, cobbleCount));
             if (cobbleCount == 0) buttons = 1;
 
-            // клики SWAP (клавиши 1..buttons) по слоту выхода 0
             if (!h.getSlot(0).getStack().isEmpty()) {
                 for (int k = 0; k < buttons; k++) {
                     AutoBrew.click(m, h, 0, k, SlotActionType.SWAP);
