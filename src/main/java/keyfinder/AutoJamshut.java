@@ -81,15 +81,15 @@ public class AutoJamshut {
             int foodSlot = findFoodSlot(m);
             if (foodSlot >= 0) {
                 eating = true;
-                restoreSlot = m.player.getInventory().selectedSlot;
-                m.player.getInventory().selectedSlot = foodSlot;
+                restoreSlot = m.player.getInventory().getSelectedSlot();
+                m.player.getInventory().setSelectedSlot(foodSlot);
                 m.options.useKey.setPressed(true);
             }
         }
         if (eating) {
             if (m.player.getHungerManager().getFoodLevel() >= 20 || findFoodSlot(m) < 0) {
                 m.options.useKey.setPressed(false);
-                if (restoreSlot >= 0) m.player.getInventory().selectedSlot = restoreSlot;
+                if (restoreSlot >= 0) m.player.getInventory().setSelectedSlot(restoreSlot);
                 restoreSlot = -1;
                 eating = false;
             }
