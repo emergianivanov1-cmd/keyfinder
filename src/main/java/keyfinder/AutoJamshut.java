@@ -92,9 +92,7 @@ public class AutoJamshut {
     }
 
     static Item itemByName(String n) {
-        for (Item it : Registries.ITEM)
-            if (new ItemStack(it).getName().getString().equalsIgnoreCase(n)) return it;
-        return null;
+        return JamshutItems.find(n);
     }
         static boolean read(MinecraftClient m) {
         ScreenHandler h = AutoBrew.hs(m);
@@ -127,7 +125,7 @@ public class AutoJamshut {
         }
         target = itemByName(name);
         if (target == null) {
-            running = false; AutoBrew.stop(m, "не знаю предмет: " + name); return false;
+            running = false; AutoBrew.stop(m, "нет в словаре: " + name + " (кинь мне, добавлю)"); return false;
         }
         blockId = Registries.ITEM.getId(target).getPath();
         say(m, "принести " + name + ": " + doneNow + "/" + goal);
