@@ -20,7 +20,6 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
-import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -339,12 +338,12 @@ public class AutoJamshut {
                 if (mode == 5) {
                     AutoBrew.moveLoop(false, AutoJamshut::depositItem, 0);
                 } else {
-                    Predicate<ItemStack> pred = mode == 0 ? AutoJamshut::wantItem
+                    AutoBrew.Pick pick = mode == 0 ? AutoJamshut::wantItem
                         : mode == 1 ? AutoJamshut::wantTool
                         : mode == 2 ? AutoJamshut::wantFood
                         : mode == 3 ? AutoJamshut::wantCraftIng
                         : AutoJamshut::wantCobble;
-                    AutoBrew.moveLoop(true, pred, 0);
+                    AutoBrew.moveLoop(true, pick, 0);
                 }
                 AutoBrew.closeScr();
                 visit(list, i + 1, mode);
