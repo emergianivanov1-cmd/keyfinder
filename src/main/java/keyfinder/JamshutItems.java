@@ -4,9 +4,8 @@ import net.minecraft.client.MinecraftClient;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.item.Items;
-import net.minecraft.recipe.Ingredient;
-import net.minecraft.recipe.RecipeEntry;
 import net.minecraft.registry.Registries;
+import net.minecraft.registry.tag.ItemTags;
 import net.minecraft.util.Identifier;
 
 import java.util.ArrayList;
@@ -67,9 +66,22 @@ public class JamshutItems {
         b("lapis_lazuli", "lapis_ore");
 
         CRAFT_FALLBACK.put(Items.OAK_DOOR, Items.OAK_PLANKS);
+        CRAFT_FALLBACK.put(Items.SPRUCE_DOOR, Items.SPRUCE_PLANKS);
+        CRAFT_FALLBACK.put(Items.BIRCH_DOOR, Items.BIRCH_PLANKS);
+        CRAFT_FALLBACK.put(Items.JUNGLE_DOOR, Items.JUNGLE_PLANKS);
+        CRAFT_FALLBACK.put(Items.ACACIA_DOOR, Items.ACACIA_PLANKS);
+        CRAFT_FALLBACK.put(Items.DARK_OAK_DOOR, Items.DARK_OAK_PLANKS);
+        CRAFT_FALLBACK.put(Items.MANGROVE_DOOR, Items.MANGROVE_PLANKS);
+        CRAFT_FALLBACK.put(Items.CHERRY_DOOR, Items.CHERRY_PLANKS);
         CRAFT_FALLBACK.put(Items.OAK_PLANKS, Items.OAK_LOG);
-        CRAFT_FALLBACK.put(Items.BIRCH_PLANKS, Items.BIRCH_LOG);
         CRAFT_FALLBACK.put(Items.SPRUCE_PLANKS, Items.SPRUCE_LOG);
+        CRAFT_FALLBACK.put(Items.BIRCH_PLANKS, Items.BIRCH_LOG);
+        CRAFT_FALLBACK.put(Items.JUNGLE_PLANKS, Items.JUNGLE_LOG);
+        CRAFT_FALLBACK.put(Items.ACACIA_PLANKS, Items.ACACIA_LOG);
+        CRAFT_FALLBACK.put(Items.DARK_OAK_PLANKS, Items.DARK_OAK_LOG);
+        CRAFT_FALLBACK.put(Items.MANGROVE_PLANKS, Items.MANGROVE_LOG);
+        CRAFT_FALLBACK.put(Items.CHERRY_PLANKS, Items.CHERRY_LOG);
+        CRAFT_FALLBACK.put(Items.STICK, Items.OAK_PLANKS);
     }
 
     static Item find(String name) {
@@ -89,34 +101,25 @@ public class JamshutItems {
         return BLOCK_ID.getOrDefault(id, id);
     }
 
-    // Все ингредиенты для крафта предмета (сначала из рецептов клиента, потом фолбэк)
     static List<Item> ingredientsFor(MinecraftClient m, Item result) {
         List<Item> out = new ArrayList<>();
         if (result == null) return out;
 
-        if (m != null && m.world != null) {
-            try {
-                var mgr = m.world.getRecipeManager();
-                for (RecipeEntry<?> entry : mgr.values()) {
-                    var res = entry.value().getResult(m.world.getRegistryManager());
-                    if (res != null && res.isOf(result)) {
-                        for (Ingredient ing : entry.value().getIngredients()) {
-                            for (ItemStack st : ing.getMatchingStacks()) {
-                                if (!st.isEmpty() && !out.contains(st.getItem())) {
-                                    out.add(st.getItem());
-                                }
-                            }
-                        }
-                        if (!out.isEmpty()) return out;
-                    }
-                }
-            } catch (Throwable ignored) {
-                // на серверах/маппингах 1.21.11 состав рецептов может быть скрыт
-            }
+        Item fb = CRAFT_FALLBACK.get(result);
+        if (fb != null) {
+            out.add(fb);
+            return out;
         }
 
-        Item fb = CRAFT_FALLBACK.get(result);
-        if (fb != null) out.add(fb);
+        ItemStack st = new ItemStack(result);
+        if (st.isIn(ItemTags.PLANKS)) {
+            out.add(Items.OAK_LOG);
+            return out;
+        }
+        if (st.isIn(ItemTags.DOORS) || st.isIn(ItemTags.TRAPDOORS) || st.isIn(ItemTags.FENCES)) {
+            out.add(Items.OAK_PLANKS);
+            return out;
+        }
         return out;
     }
 }
