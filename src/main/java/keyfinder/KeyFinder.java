@@ -231,9 +231,9 @@ public class KeyFinder implements ClientModInitializer {
         // ===== УТИЛИТЫ =====
     static Path cfg(String n) { return FabricLoader.getInstance().getConfigDir().resolve(n); }
 
-    static void say(MinecraftClient mc, String m) {
-        Text.literal("[RWCore client] " + m)
-    }
+        static void say(MinecraftClient mc, String m) {
+        if (mc.player != null) mc.player.sendMessage(Text.literal("[RWCore client] " + m), false);
+        }
 
     static void log(String s) {
         try {
