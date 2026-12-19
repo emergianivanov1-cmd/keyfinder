@@ -17,7 +17,7 @@ public class KFMenu extends Screen {
         ROW = 0xFF21173A, ACCENT = 0xFFA855F7, TAB_ON = 0xFF5B21B6, TAB_HOVER = 0xFF2E1F4F,
         OFF = 0xFF3B3552, KNOB_OFF = 0xFFC4BCD8, WHITE = 0xFFFFFFFF, GRAY = 0xFF9A90B5,
         GREEN = 0xFF55FF55, RED = 0xFFFF5555;
-    static final String[] TABS = {"Функции", "Авто варка", "Статистика"};
+    static final String[] TABS = {"Функции", "Авто варка", "Auto Jamshut", "Статистика"};
     static final String[] NAMES = {"Синие ключи", "Зелёные ключи", "Красные ключи", "Др. ключи",
         "Гепл", "Чарка", "Эффективность"};
 
@@ -106,8 +106,7 @@ public class KFMenu extends Screen {
             if (act.equals(cap)) cap = null;
         }
     }
-
-    @Override
+        @Override
     public void render(DrawContext ctx, int mx, int my, float delta) {
         MinecraftClient mc = MinecraftClient.getInstance();
         TextRenderer tr = mc.textRenderer;
@@ -190,6 +189,19 @@ public class KFMenu extends Screen {
             ctx.drawTextWithShadow(tr, "Круг: проверка, закупка, 15 нажатий рычага", cx, y, GRAY); y += 11;
             String stt = AutoBrew.status.isEmpty() ? "-" : AutoBrew.status;
             ctx.drawTextWithShadow(tr, "Статус: " + stt, cx, y, AutoBrew.on ? GREEN : GRAY);
+                    } else if (tab == 2) {
+            ctx.drawTextWithShadow(tr, "Auto Jamshut", cx, y, ACCENT); y += 13;
+            for (int i = 1; i <= 3; i++) {
+                boolean act = AutoJamshut.running && AutoJamshut.section == i;
+                if (btn(cx, y, cw, 20, (act ? "Стоп: Quest " : "Quest ") + i)) {
+                    AutoJamshut.toggle(mc, i);
+                    close();
+                    return;
+                }
+                y += 24;
+            }
+            ctx.drawTextWithShadow(tr, "Статус: " + (AutoJamshut.running ? AutoBrew.status : "-"), cx, y + 2,
+                AutoJamshut.running ? GREEN : GRAY);
         } else {
             ctx.drawTextWithShadow(tr, "Что нашёл", cx, y, ACCENT);
             ctx.drawTextWithShadow(tr, "сессия", cx + 108, y, GRAY);
@@ -207,4 +219,4 @@ public class KFMenu extends Screen {
             ctx.drawTextWithShadow(tr, String.valueOf(KeyFinder.gCount), cx + 108, y + 1, WHITE);
         }
     }
-                 }
+}
