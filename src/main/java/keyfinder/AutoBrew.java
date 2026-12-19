@@ -84,7 +84,7 @@ public class AutoBrew {
     static void tick(MinecraftClient m) {
         if (!on) return;
         if (m.player == null || m.world == null) { on = false; q.clear(); return; }
-        if (KeyFinder.enabled) { stop(m, "включён Кей финдер"); return; }
+        if (KeyFinder.enabled) { stop(m, "включён RWCore client"); return; }
         if (wait > 0) { wait--; return; }
         Step s = q.peekFirst();
         if (s == null) { stop(m, "очередь пуста"); return; }
