@@ -29,7 +29,7 @@ public class KFMenu extends Screen {
     int fx, fy;
     boolean fclick, frclick;
 
-    public KFMenu() { super(Text.literal("KeyFinder")); }
+    public KFMenu() { super(Text.literal("RWCore client")); }
 
     @Override public boolean shouldPause() { return false; }
     @Override public boolean shouldCloseOnEsc() { return cap == null; }
