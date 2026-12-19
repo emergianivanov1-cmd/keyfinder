@@ -10,6 +10,7 @@ import net.minecraft.item.ItemStack;
 import net.minecraft.item.Items;
 import net.minecraft.registry.tag.ItemTags;
 import net.minecraft.registry.tag.TagKey;
+import net.minecraft.screen.CraftingScreenHandler;
 import net.minecraft.screen.ScreenHandler;
 import net.minecraft.screen.slot.SlotActionType;
 import net.minecraft.text.Text;
@@ -23,13 +24,14 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public class AutoJamshut {
-    static final int HUNT_TICKS = 6000; // 5 минут поиска до нового /rtp
+    static final int HUNT_TICKS = 6000;
     static final int MAX_TOOL_STASH = 2;
 
-    static boolean running, submitted, mineMode, eating;
+    static boolean running, submitted, mineMode, craftMode, eating;
     static int section = 1, goal, doneNow, restarts, deadT, restoreSlot = -1;
     static String lastKey = "";
     static Item target;
+    static Item craftIngredient;
     static String blockId = "";
     static double px, pz;
     static BlockPos homePos;
@@ -43,15 +45,16 @@ public class AutoJamshut {
     static void toggle(MinecraftClient m, int sec) {
         if (m.player == null) return;
         if (running) {
-            running = false; eating = false; mineMode = false;
+            running = false; eating = false; mineMode = false; craftMode = false;
             KeyFinder.baritone(m, "#stop");
             AutoBrew.stop(m, "выключен");
             return;
         }
         if (AutoBrew.on) { say(m, "сначала выключи авто варку"); return; }
         if (KeyFinder.enabled) KeyFinder.handle("stop");
-        section = sec; restarts = 0; deadT = 0; submitted = false; mineMode = false; eating = false;
-        lastKey = ""; homePos = null; restoreSlot = -1;
+        section = sec; restarts = 0; deadT = 0; submitted = false;
+        mineMode = false; craftMode = false; eating = false;
+        craftIngredient = null; lastKey = ""; homePos = null; restoreSlot = -1;
         AutoBrew.q.clear(); AutoBrew.buf = null; AutoBrew.wait = 0; AutoBrew.curT = 0;
         AutoBrew.on = true; running = true;
         say(m, "quest " + sec);
@@ -162,19 +165,21 @@ public class AutoJamshut {
         }
         lastKey = key; submitted = false;
         if (doneNow >= goal) {
-            mineMode = false;
-            AutoBrew.inject(AutoJamshut::submit);
+            mineMode = false; craftMode = false;
+            AutoBrew.inject(AutoJamshut::returnStashAndSubmit);
             return false;
         }
 
         String name = null;
-        boolean breakQuest = false;
+        boolean breakQuest = false, craftQuest = false;
         String[] ln = all.split("\n");
         for (int i = 0; i < ln.length && name == null; i++) {
             boolean isBring = ln[i].contains("принести");
             boolean isBreak = ln[i].contains("сломать");
-            if (isBring || isBreak) {
+            boolean isCraft = ln[i].contains("скрафтить");
+            if (isBring || isBreak || isCraft) {
                 breakQuest = isBreak;
+                craftQuest = isCraft;
                 for (int j = i + 1; j < ln.length; j++) {
                     if (!ln[j].isBlank()) { name = ln[j].trim(); break; }
                 }
@@ -188,8 +193,18 @@ public class AutoJamshut {
             running = false; AutoBrew.stop(m, "нет в словаре: " + name + " (кинь мне, добавлю)"); return false;
         }
         mineMode = breakQuest;
+        craftMode = craftQuest;
         blockId = JamshutItems.blockIdFor(target);
-        say(m, (mineMode ? "сломать " : "принести ") + name + ": " + doneNow + "/" + goal);
+
+        if (craftMode) {
+            List<Item> ings = JamshutItems.ingredientsFor(m, target);
+            craftIngredient = ings.isEmpty() ? target : ings.get(0);
+        } else {
+            craftIngredient = null;
+        }
+
+        String kind = craftMode ? "скрафтить " : (mineMode ? "сломать " : "принести ");
+        say(m, kind + name + ": " + doneNow + "/" + goal);
         return true;
     }
 
@@ -203,7 +218,8 @@ public class AutoJamshut {
     static void work() {
         AutoBrew.act(3, m -> { if (AutoBrew.hs(m) != null) m.player.closeHandledScreen(); });
         AutoBrew.act(0, m -> {
-            if (!mineMode && have(m) >= need()) AutoBrew.inject(AutoJamshut::submit);
+            if (craftMode) AutoBrew.inject(AutoJamshut::fetchForCraft);
+            else if (!mineMode && have(m) >= need()) AutoBrew.inject(AutoJamshut::returnStashAndSubmit);
             else AutoBrew.inject(AutoJamshut::fetch);
         });
     }
@@ -260,6 +276,17 @@ public class AutoJamshut {
         return s.isOf(target) && have(m) < need();
     }
 
+    static boolean wantCraftIng(ItemStack s) {
+        MinecraftClient m = MinecraftClient.getInstance();
+        if (craftIngredient == null) return false;
+        return s.isOf(craftIngredient) && AutoBrew.cnt(m, craftIngredient) < Math.max(16, need() * 3);
+    }
+
+    static boolean wantCobble(ItemStack s) {
+        MinecraftClient m = MinecraftClient.getInstance();
+        return s.isOf(Items.COBBLESTONE) && AutoBrew.cnt(m, Items.COBBLESTONE) < 9;
+    }
+
     static boolean wantTool(ItemStack s) {
         MinecraftClient m = MinecraftClient.getInstance();
         TagKey<Item> needed = toolForBlock();
@@ -274,7 +301,18 @@ public class AutoJamshut {
         return !s.isEmpty() && s.get(DataComponentTypes.FOOD) != null && countFood(m) < 16;
     }
 
-    static void sweep(int mode) { // 0=items, 1=tool, 2=food
+    static boolean depositItem(ItemStack s) {
+        if (s.isEmpty()) return false;
+        if (s.get(DataComponentTypes.FOOD) != null) return false;
+        return s.isOf(target)
+            || (craftIngredient != null && s.isOf(craftIngredient))
+            || s.isOf(Items.COBBLESTONE)
+            || s.isIn(ItemTags.PICKAXES)
+            || s.isIn(ItemTags.AXES)
+            || s.isIn(ItemTags.SHOVELS);
+    }
+
+    static void sweep(int mode) { // 0=items, 1=tool, 2=food, 3=craftIng, 4=cobble, 5=deposit
         AutoBrew.act(0, m -> {
             findChests(m);
             List<BlockPos> list = new ArrayList<>(chests);
@@ -289,13 +327,24 @@ public class AutoJamshut {
             if (mode == 0 && have(m) >= need()) return;
             if (mode == 1 && countTag(m, toolForBlock()) >= MAX_TOOL_STASH) return;
             if (mode == 2 && countFood(m) >= 16) return;
+            if (mode == 3 && craftIngredient != null && AutoBrew.cnt(m, craftIngredient) >= Math.max(16, need() * 3)) return;
+            if (mode == 4 && AutoBrew.cnt(m, Items.COBBLESTONE) >= 9) return;
             BlockPos c = list.get(i);
             AutoBrew.inject(() -> {
                 AutoBrew.status = "Jamshut: сундук " + (i + 1) + "/" + list.size();
                 AutoBrew.goNear(() -> c);
                 AutoBrew.openBlock(m2 -> AutoBrew.isCont(AutoBrew.hs(m2)), "не открылся сундук");
                 AutoBrew.act(0, m2 -> { AutoBrew.skip.clear(); AutoBrew.lastSlot = -1; });
-                AutoBrew.moveLoop(true, mode == 0 ? AutoJamshut::wantItem : (mode == 1 ? AutoJamshut::wantTool : AutoJamshut::wantFood), 0);
+                if (mode == 5) {
+                    AutoBrew.moveLoop(false, AutoJamshut::depositItem, 0);
+                } else {
+                    var pred = mode == 0 ? (java.util.function.Predicate<ItemStack>) AutoJamshut::wantItem
+                        : mode == 1 ? AutoJamshut::wantTool
+                        : mode == 2 ? AutoJamshut::wantFood
+                        : mode == 3 ? AutoJamshut::wantCraftIng
+                        : AutoJamshut::wantCobble;
+                    AutoBrew.moveLoop(true, pred, 0);
+                }
                 AutoBrew.closeScr();
                 visit(list, i + 1, mode);
             });
@@ -308,7 +357,7 @@ public class AutoJamshut {
         if (!mineMode) {
             sweep(0);
             AutoBrew.act(0, m -> {
-                if (have(m) >= need()) { AutoBrew.inject(AutoJamshut::submit); return; }
+                if (have(m) >= need()) { AutoBrew.inject(AutoJamshut::returnStashAndSubmit); return; }
                 AutoBrew.inject(() -> {
                     sweep(1);
                     AutoBrew.act(0, m2 -> AutoBrew.inject(() -> { sweep(2); AutoBrew.act(0, m3 -> AutoBrew.inject(AutoJamshut::hunt)); }));
@@ -318,6 +367,107 @@ public class AutoJamshut {
             sweep(1);
             AutoBrew.act(0, m -> AutoBrew.inject(() -> { sweep(2); AutoBrew.act(0, m2 -> AutoBrew.inject(AutoJamshut::hunt)); }));
         }
+    }
+
+    static void fetchForCraft() {
+        AutoBrew.act(0, m -> AutoBrew.status = "Jamshut: иду на /home 1 (крафт)");
+        home();
+        sweep(3);
+        AutoBrew.act(0, m -> AutoBrew.inject(() -> {
+            sweep(4);
+            AutoBrew.act(0, m2 -> AutoBrew.inject(AutoJamshut::openCraftAndBug));
+        }));
+    }
+
+    static void openCraftAndBug() {
+        AutoBrew.act(0, m -> {
+            AutoBrew.status = "Jamshut: /craft";
+            KeyFinder.cmd(m, "craft");
+        });
+        AutoBrew.until(m -> AutoBrew.hs(m) instanceof CraftingScreenHandler, 80, "/craft не открыл верстак");
+        AutoBrew.act(12, m -> {
+            if (!(AutoBrew.hs(m) instanceof CraftingScreenHandler)) {
+                KeyFinder.cmd(m, "crafts");
+            }
+        });
+        AutoBrew.until(m -> AutoBrew.hs(m) instanceof CraftingScreenHandler, 80, "/crafts не открыл верстак");
+        AutoBrew.act(0, m -> {
+            if (!(AutoBrew.hs(m) instanceof CraftingScreenHandler)) {
+                running = false;
+                AutoBrew.stop(m, "не удалось открыть верстак (/craft и /crafts)");
+                return;
+            }
+            AutoBrew.inject(AutoJamshut::craftBugLoop);
+        });
+    }
+
+    static void craftBugLoop() {
+        AutoBrew.act(6, m -> {
+            ScreenHandler h = AutoBrew.hs(m);
+            if (!(h instanceof CraftingScreenHandler)) {
+                AutoBrew.inject(AutoJamshut::returnStashAndSubmit);
+                return;
+            }
+
+            // раскладываем ингредиент в сетку 1..9 (если пусто)
+            int ingSlot = findInvSlot(m, craftIngredient);
+            if (ingSlot >= 0) {
+                for (int i = 1; i <= 9; i++) {
+                    if (h.getSlot(i).getStack().isEmpty()) {
+                        AutoBrew.click(m, h, ingSlot, 0, SlotActionType.PICKUP);
+                        AutoBrew.click(m, h, i, 1, SlotActionType.PICKUP);
+                        AutoBrew.click(m, h, ingSlot, 0, SlotActionType.PICKUP);
+                        break;
+                    }
+                }
+            }
+
+            // кладём булыжник в слоты хотбара 0..8 (сколько есть, без добивки до 9)
+            int cobbleCount = 0;
+            int base = h.slots.size() - 9;
+            for (int b = 0; b < 9; b++) {
+                int cSlot = findInvSlot(m, Items.COBBLESTONE);
+                if (cSlot < 0) break;
+                ItemStack hb = h.getSlot(base + b).getStack();
+                if (hb.isEmpty() || !hb.isOf(Items.COBBLESTONE)) {
+                    AutoBrew.click(m, h, cSlot, 0, SlotActionType.PICKUP);
+                    AutoBrew.click(m, h, base + b, 0, SlotActionType.PICKUP);
+                    if (!h.getCursorStack().isEmpty()) {
+                        AutoBrew.click(m, h, cSlot, 0, SlotActionType.PICKUP);
+                    }
+                }
+                if (h.getSlot(base + b).getStack().isOf(Items.COBBLESTONE)) cobbleCount++;
+            }
+
+            int buttons = Math.max(1, Math.min(9, cobbleCount));
+            if (cobbleCount == 0) buttons = 1;
+
+            // клики SWAP (клавиши 1..buttons) по слоту выхода 0
+            if (!h.getSlot(0).getStack().isEmpty()) {
+                for (int k = 0; k < buttons; k++) {
+                    AutoBrew.click(m, h, 0, k, SlotActionType.SWAP);
+                }
+            }
+
+            AutoBrew.inject(AutoJamshut::craftBugLoop);
+        });
+    }
+
+    static int findInvSlot(MinecraftClient m, Item item) {
+        if (item == null) return -1;
+        ScreenHandler h = m.player.currentScreenHandler;
+        for (int i = 10; i < h.slots.size(); i++) {
+            if (h.getSlot(i).getStack().isOf(item)) return i;
+        }
+        return -1;
+    }
+
+    static void returnStashAndSubmit() {
+        AutoBrew.act(4, m -> { if (AutoBrew.hs(m) != null) m.player.closeHandledScreen(); });
+        AutoBrew.act(0, m -> AutoBrew.status = "Jamshut: возвращаю в сундуки");
+        home();
+        sweep(5);
+        AutoBrew.act(0, m -> AutoBrew.inject(AutoJamshut::submit));
     }
 
     static void rtp() {
@@ -361,13 +511,13 @@ public class AutoJamshut {
             }
             if (!mineMode && have(m) >= need()) {
                 KeyFinder.baritone(m, "#stop");
-                AutoBrew.inject(AutoJamshut::submit);
+                AutoBrew.inject(AutoJamshut::returnStashAndSubmit);
                 return;
             }
             if (left <= 0) {
                 KeyFinder.baritone(m, "#stop");
                 if (mineMode) {
-                    AutoBrew.inject(AutoJamshut::submit);
+                    AutoBrew.inject(AutoJamshut::returnStashAndSubmit);
                 } else {
                     say(m, "не нашёл за 5 минут, новый /rtp");
                     AutoBrew.inject(AutoJamshut::hunt);
