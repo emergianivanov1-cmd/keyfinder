@@ -42,6 +42,9 @@ public class AutoJamshut {
     static BlockPos homePos;
     static final List<BlockPos> chests = new ArrayList<>();
     static final Set<BlockPos> badChests = new HashSet<>();
+    static boolean breakOff;
+    static double gx, gz;
+    static int gStuck;
 
     static void say(MinecraftClient m, String s) { KeyFinder.say(m, "Auto Jamshut: " + s); }
     static int need() { return Math.max(0, goal - doneNow); }
@@ -49,7 +52,7 @@ public class AutoJamshut {
 
     static void toggle(MinecraftClient m, int sec) {
         if (m.player == null) return;
-        if (running) { running = false; eating = false; mineMode = false; craftMode = false; KeyFinder.baritone(m, "#stop"); AutoBrew.stop(m, "выключен"); return; }
+        if (running) { running = false; eating = false; mineMode = false; craftMode = false; KeyFinder.baritone(m, "#stop"); KeyFinder.baritone(m, "#set allowBreak true"); breakOff = false; AutoBrew.stop(m, "выключен"); return; }
         if (AutoBrew.on) { say(m, "сначала выключи авто варку"); return; }
         if (KeyFinder.enabled) KeyFinder.handle("stop");
         section = sec; restarts = 0; deadT = 0; submitted = false; mineMode = false; craftMode = false; eating = false;
@@ -59,6 +62,7 @@ public class AutoJamshut {
     }
 
     static void tick(MinecraftClient m) {
+        if (!running && breakOff && m.player != null) { KeyFinder.baritone(m, "#set allowBreak true"); breakOff = false; return; }
         if (!running || !AutoBrew.on || m.player == null) { if (running && !AutoBrew.on) running = false; return; }
         if (!m.player.isAlive()) {
             AutoBrew.wait = 9999;
@@ -106,8 +110,7 @@ public class AutoJamshut {
     }
 
     static Item itemByName(String n) { return JamshutItems.find(n); }
-
-    static TagKey<Item> toolForBlock() {
+        static TagKey<Item> toolForBlock() {
         if (target == null) return ItemTags.PICKAXES;
         ItemStack st = new ItemStack(target);
         if (st.isIn(ItemTags.LOGS) || st.isIn(ItemTags.PLANKS)) return ItemTags.AXES;
@@ -123,7 +126,8 @@ public class AutoJamshut {
         }
         return false;
     }
-        static boolean read(MinecraftClient m) {
+
+    static boolean read(MinecraftClient m) {
         ScreenHandler h = AutoBrew.hs(m);
         if (!AutoBrew.isCont(h)) { running = false; AutoBrew.stop(m, "меню квестов не открылось"); return false; }
         int s = lastSlot(h);
@@ -182,8 +186,7 @@ public class AutoJamshut {
             });
         });
     }
-
-    static boolean isDoubleChest(MinecraftClient m, BlockPos p) {
+        static boolean isDoubleChest(MinecraftClient m, BlockPos p) {
         BlockState bs = m.world.getBlockState(p);
         return (bs.isOf(Blocks.CHEST) || bs.isOf(Blocks.TRAPPED_CHEST)) && AutoBrew.partner(m, p) != null;
     }
@@ -225,9 +228,19 @@ public class AutoJamshut {
     static boolean depositItem(ItemStack s) { return !s.isEmpty() && s.get(DataComponentTypes.FOOD) == null && (s.isOf(target) || (craftIngredient != null && s.isOf(craftIngredient)) || s.isIn(ItemTags.PICKAXES) || s.isIn(ItemTags.AXES) || s.isIn(ItemTags.SHOVELS)); }
 
     static void sweep(int mode) {
-        AutoBrew.act(0, m -> { KeyFinder.baritone(m, "#stop"); findChests(m); List<BlockPos> list = new ArrayList<>(chests); say(m, "двойных сундуков: " + list.size()); AutoBrew.inject(() -> visit(list, 0, mode)); });
+        AutoBrew.act(0, m -> {
+            KeyFinder.baritone(m, "#stop");
+            KeyFinder.baritone(m, "#set allowBreak false");
+            breakOff = true;
+            findChests(m);
+            List<BlockPos> list = new ArrayList<>(chests);
+            say(m, "двойных сундуков: " + list.size());
+            AutoBrew.inject(() -> visit(list, 0, mode));
+        });
+        AutoBrew.act(0, m -> { KeyFinder.baritone(m, "#set allowBreak true"); breakOff = false; });
     }
-        static void visit(List<BlockPos> list, int i, int mode) {
+
+    static void visit(List<BlockPos> list, int i, int mode) {
         AutoBrew.act(0, m -> {
             if (i >= list.size()) return;
             if (mode == 0 && have(m) >= need()) return;
@@ -238,21 +251,50 @@ public class AutoJamshut {
             if (badChests.contains(c)) { AutoBrew.inject(() -> visit(list, i + 1, mode)); return; }
             AutoBrew.inject(() -> {
                 AutoBrew.status = "Jamshut: сундук " + (i + 1) + "/" + list.size();
-                AutoBrew.goNear(() -> c);
-                AutoBrew.openBlock(m2 -> AutoBrew.isCont(AutoBrew.hs(m2)), "не открылся сундук");
-                AutoBrew.act(0, m2 -> {
-                    if (!AutoBrew.isCont(AutoBrew.hs(m2))) { badChests.add(c); return; }
-                    AutoBrew.skip.clear(); AutoBrew.lastSlot = -1;
-                    AutoBrew.Pick pick = mode == 0 ? AutoJamshut::wantItem : mode == 1 ? AutoJamshut::wantTool : mode == 2 ? AutoJamshut::wantFood : mode == 3 ? AutoJamshut::wantCraftIng : AutoJamshut::depositItem;
-                    AutoBrew.moveLoop(mode != 4, pick, 0);
-                });
-                AutoBrew.closeScr();
-                visit(list, i + 1, mode);
+                goChest(c, 0, () -> tryOpen(c, 3, () -> takeFrom(list, i, mode), () -> skipChest(list, i, mode, c)), () -> skipChest(list, i, mode, c));
             });
         });
     }
 
-    static void fetch() {
+    static void skipChest(List<BlockPos> list, int i, int mode, BlockPos c) {
+        AutoBrew.act(0, m -> { badChests.add(c); AutoBrew.inject(() -> visit(list, i + 1, mode)); });
+    }
+
+    // идём к сундуку без ломания блоков; если Baritone стоит на месте 4 секунды, сундук пропускаем
+    static void goChest(BlockPos c, int t, Runnable ok, Runnable fail) {
+        AutoBrew.act(10, m -> {
+            if (t == 0) {
+                BlockPos n = KeyFinder.near(m, c, false);
+                KeyFinder.baritone(m, "#goto " + n.getX() + " " + n.getY() + " " + n.getZ());
+                gx = m.player.getX(); gz = m.player.getZ(); gStuck = 0;
+            }
+            if (KeyFinder.reach(m, c)) { KeyFinder.baritone(m, "#stop"); AutoBrew.inject(ok); return; }
+            if (Math.hypot(m.player.getX() - gx, m.player.getZ() - gz) < 0.15) gStuck++; else gStuck = 0;
+            gx = m.player.getX(); gz = m.player.getZ();
+            if (t > 0 && (gStuck >= 8 || t >= 600)) { KeyFinder.baritone(m, "#stop"); say(m, "не дойти без ломания, пропускаю сундук"); AutoBrew.inject(fail); return; }
+            AutoBrew.inject(() -> goChest(c, t + 10, ok, fail));
+        });
+    }
+
+    static void tryOpen(BlockPos c, int tries, Runnable ok, Runnable fail) {
+        AutoBrew.act(0, m -> { if (!AutoBrew.isCont(AutoBrew.hs(m))) KeyFinder.useBlock(m, c); });
+        AutoBrew.act(8, m -> {
+            if (AutoBrew.isCont(AutoBrew.hs(m))) { AutoBrew.inject(ok); return; }
+            if (tries <= 1) { AutoBrew.inject(fail); return; }
+            AutoBrew.inject(() -> tryOpen(c, tries - 1, ok, fail));
+        });
+    }
+
+    static void takeFrom(List<BlockPos> list, int i, int mode) {
+        AutoBrew.act(0, m -> {
+            AutoBrew.skip.clear(); AutoBrew.lastSlot = -1;
+            AutoBrew.Pick pick = mode == 0 ? AutoJamshut::wantItem : mode == 1 ? AutoJamshut::wantTool : mode == 2 ? AutoJamshut::wantFood : mode == 3 ? AutoJamshut::wantCraftIng : AutoJamshut::depositItem;
+            AutoBrew.inject(() -> AutoBrew.moveLoop(mode != 4, pick, 0));
+        });
+        AutoBrew.closeScr();
+        visit(list, i + 1, mode);
+    }
+        static void fetch() {
         AutoBrew.act(0, m -> AutoBrew.status = "Jamshut: иду на /home 1");
         home();
         if (!mineMode) {
